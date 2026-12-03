@@ -1,0 +1,45 @@
+import gymnasium as gym
+import highway_env
+import numpy as np
+
+def make_environment(render_mode=None): #Create and return our driving environment
+    config = { #Env config
+        "observation": { #Observation returned to agent
+            "type": "TimeToCollision", #Represents surrounding traffic using TTC info
+            "horizon": 5 #Time horizon used when calculating TTC (in seconds)
+        },
+        "action": { #How agent interacts with environment
+            "type": "DiscreteMetaAction" #Discrete set of actions {LANE_LEFT, IDLE, LANE_RIGHT, FASTER, SLOWER}
+        }
+    }
+
+    env = gym.make( #Create the HighwayEnv environment
+        "two-way-v0",
+        config=config,
+        render_mode=render_mode #Whether environemnt displays graphical simulation
+    )
+
+    return env
+
+env = make_environment(render_mode="human")
+
+observation, info = env.reset(seed=42)
+
+print("Observation shape:", observation.shape)
+print("Observation space:", env.observation_space)
+print("Action space:", env.action_space)
+print("Number of actions:", env.action_space.n)
+
+print("\nAction mapping:")
+
+print(env.unwrapped.action_type.actions_indexes)
+
+for step in range(100):
+    action = env.action_space.sample()
+
+    observation, reward, terminated, truncated, info = env.step(action)
+
+    if terminated or truncated:
+        observation, info = env.reset()
+
+env.close()
