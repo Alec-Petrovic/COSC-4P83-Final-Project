@@ -1,0 +1,1179 @@
+# ==========================================
+# PPO-LAGRANGIAN HYPERPARAMETERS
+# ==========================================
+
+SEED = 42
+
+TOTAL_TIMESTEPS = 200_000
+ROLLOUT_STEPS = 2048
+BATCH_SIZE = 256
+UPDATE_EPOCHS = 10
+
+GAMMA = 0.99
+GAE_LAMBDA = 0.95
+CLIP_EPSILON = 0.2
+
+ACTOR_CRITIC_LR = 3e-4
+ENTROPY_COEF = 0.01
+
+VALUE_COEF = 0.25
+COST_VALUE_COEF = 0.25
+MAX_GRAD_NORM = 1.0
+
+# ==========================================
+# LAGRANGIAN HYPERPARAMETERS
+# ==========================================
+INITIAL_LAMBDA = 0.0
+LAGRANGE_LR = 0.05
+MAX_LAMBDA = 3.0
+COST_EMA_ALPHA = 0.5
+COST_LIMIT = 0.05
+
+# Keep lambda at 0 until the agent has learned basic crash avoidance
+LAMBDA_WARMUP_UPDATES = 40
+# Cap on the relative violation used in the lambda update
+MAX_RELATIVE_VIOLATION = 2.0
+
+# ==========================================
+# SAFETY COST WEIGHTS
+# ==========================================
+COLLISION_COST = 5.0
+NEAR_COLLISION_COST = 0.25 
+MARGIN_COST = 0.1      
+
+# ==========================================
+# DEVICE AND RANDOM SEEDS
+# ==========================================
+
+device = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+
+torch.set_num_threads(1)
+
+print("Using device:", device)
+
+# ==========================================
+# ENVIRONMENT
+# ==========================================
+
+env = make_environment()
+env.action_space.seed(SEED)
+
+observation_shape = env.observation_space.shape
+action_dim = env.action_space.n
+
+print("Observation shape:", observation_shape)
+print("Number of actions:", action_dim)
+
+assert action_dim == 5, "Expected five discrete actions."
+
+# ==========================================
+# ACTOR-CRITIC NETWORK
+# ==========================================
+
+agent = LagrangianActorCritic(
+    observation_shape,
+    action_dim
+).to(device)
+
+optimizer = optim.Adam(
+    agent.parameters(),
+    lr=ACTOR_CRITIC_LR
+)
+
+# ==========================================
+# LAGRANGE MULTIPLIER
+# ==========================================
+
+lagrange_multiplier = INITIAL_LAMBDA
+
+# Exponential moving average of rollout safety cost
+smoothed_rollout_cost = None
+
+# ==========================================
+# HELPER FUNCTION
+# ==========================================
+
+def to_tensor(array):
+
+    return torch.as_tensor(
+        np.asarray(array),
+        dtype=torch.float32,
+        device=device
+    )
+
+# ==========================================
+# INITIALIZE ENVIRONMENT AND STATISTICS
+# ==========================================
+
+observation, info = env.reset(seed=SEED)
+
+global_step = 0
+episode_count = 0
+
+# ==========================================
+# CURRENT EPISODE STATISTICS
+# ==========================================
+
+episode_reward = 0.0
+episode_cost = 0.0
+episode_length = 0
+
+episode_speed_sum = 0.0
+episode_speed_steps = 0
+
+episode_collision_warning_steps = 0
+episode_margin_warning_steps = 0
+episode_any_warning_steps = 0
+
+# ==========================================
+# HISTORICAL EPISODE STATISTICS
+# ==========================================
+
+episode_rewards = []
+episode_costs = []
+episode_cost_rates = []
+
+episode_lengths = []
+episode_speeds = []
+
+episode_collisions = []
+
+episode_collision_warnings = []
+episode_margin_warnings = []
+episode_near_collision_warnings = []
+
+# ==========================================
+# ENVIRONMENT TERMINATION STATISTICS
+# ==========================================
+
+total_terminated = 0
+total_truncated = 0
+
+# ==========================================
+# LAGRANGIAN STATISTICS
+# ==========================================
+
+lambda_history = []
+rollout_cost_history = []
+smoothed_cost_history = []
+safety_violation_history = []
+
+# ==========================================
+# MODEL CHECKPOINT DIRECTORY
+# ==========================================
+
+os.makedirs("models", exist_ok=True)
+
+# ==========================================
+# PPO-LAGRANGIAN TRAINING LOOP
+# ==========================================
+
+num_updates = math.ceil(
+    TOTAL_TIMESTEPS / ROLLOUT_STEPS
+)
+
+for update in range(1, num_updates + 1):
+
+    # ======================================
+    # COLLECT ROLLOUT
+    # ======================================
+
+    observations = []
+    actions = []
+    log_probs = []
+
+    rewards = []
+    costs = []
+
+    reward_values = []
+    cost_values = []
+
+    next_reward_values = []
+    next_cost_values = []
+
+    done_flags = []
+
+    for step in range(ROLLOUT_STEPS):
+
+        global_step += 1
+
+        obs_tensor = to_tensor(
+            observation
+        ).unsqueeze(0)
+
+        with torch.no_grad():
+
+            (
+                action,
+                log_prob,
+                entropy,
+                reward_value,
+                cost_value
+            ) = agent.get_action_and_value(obs_tensor)
+
+        action = int(action.item())
+
+        old_log_prob = float(log_prob.item())
+
+        current_reward_value = float(
+            reward_value.item()
+        )
+
+        current_cost_value = float(
+            cost_value.item()
+        )
+
+        # ======================================
+        # EXECUTE ACTION
+        # ======================================
+
+        (
+            next_observation,
+            reward,
+            terminated,
+            truncated,
+            info
+        ) = env.step(action)
+
+        done = terminated or truncated
+
+        vehicle = env.unwrapped.vehicle
+
+        # ======================================
+        # TRACK SPEED
+        # ======================================
+
+        episode_speed_sum += vehicle.speed
+        episode_speed_steps += 1
+
+        # ======================================
+        # DETECT TTC WARNINGS
+        # ======================================
+        
+        # Row 1 represents the actual current ego speed.
+        current_speed_ttc = next_observation[1]
+        
+        # Column 1 represents the current lane.
+        # The observation is recentered after each action.
+        current_lane_ttc = current_speed_ttc[1]
+        
+        # Inspect the first two TTC time bins.
+        collision_warning = np.any(
+            current_lane_ttc[:2] == 1.0
+        )
+        
+        margin_warning = np.any(
+            current_lane_ttc[:2] == 0.5
+        )
+        
+        # Actual physical collision
+        actual_collision = bool(vehicle.crashed)
+
+        # ======================================
+        # TRACK SAFETY WARNING FREQUENCIES
+        # ======================================
+
+        if collision_warning:
+            episode_collision_warning_steps += 1
+
+        if margin_warning:
+            episode_margin_warning_steps += 1
+
+        # Count a timestep only once, even if both
+        # types of warning occur simultaneously.
+        if collision_warning or margin_warning:
+            episode_any_warning_steps += 1
+
+        # ======================================
+        # CALCULATE SAFETY COST
+        # ======================================
+
+        # Use the highest applicable safety severity.
+        # Actual collisions take priority over warnings.
+
+        if actual_collision:
+
+            cost = COLLISION_COST
+
+        elif collision_warning:
+
+            cost = NEAR_COLLISION_COST
+
+        elif margin_warning:
+
+            cost = MARGIN_COST
+
+        else:
+
+            cost = 0.0
+
+        # ======================================
+        # TRACK EPISODE STATISTICS
+        # ======================================
+
+        episode_reward += reward
+        episode_cost += cost
+        episode_length += 1
+
+        # ======================================
+        # CALCULATE NEXT STATE VALUES
+        # ======================================
+
+        with torch.no_grad():
+
+            if terminated:
+
+                # True terminal state:
+                # No bootstrapping.
+                next_reward_value = 0.0
+                next_cost_value = 0.0
+
+            else:
+
+                # Bootstrap for both ordinary transitions
+                # and time-limit truncations.
+                next_obs_tensor = to_tensor(
+                    next_observation
+                ).unsqueeze(0)
+
+                (
+                    _,
+                    next_reward_state_value,
+                    next_cost_state_value
+                ) = agent(next_obs_tensor)
+
+                next_reward_value = float(
+                    next_reward_state_value.item()
+                )
+
+                next_cost_value = float(
+                    next_cost_state_value.item()
+                )
+
+        # ======================================
+        # STORE ROLLOUT DATA
+        # ======================================
+
+        observations.append(
+            observation.copy()
+        )
+
+        actions.append(action)
+
+        log_probs.append(old_log_prob)
+
+        rewards.append(float(reward))
+
+        costs.append(float(cost))
+
+        reward_values.append(
+            current_reward_value
+        )
+
+        cost_values.append(
+            current_cost_value
+        )
+
+        next_reward_values.append(
+            next_reward_value
+        )
+
+        next_cost_values.append(
+            next_cost_value
+        )
+
+        done_flags.append(done)
+
+        # ======================================
+        # EPISODE TERMINATION
+        # ======================================
+
+        if done:
+
+            episode_count += 1
+
+            if terminated:
+                total_terminated += 1
+
+            if truncated:
+                total_truncated += 1
+
+            # ==================================
+            # STORE EPISODE REWARD AND COST
+            # ==================================
+
+            episode_rewards.append(
+                episode_reward
+            )
+
+            episode_costs.append(
+                episode_cost
+            )
+
+            # Average weighted safety cost per timestep
+            episode_cost_rate = (
+                episode_cost / max(episode_length, 1)
+            )
+
+            episode_cost_rates.append(
+                episode_cost_rate
+            )
+
+            # ==================================
+            # STORE EPISODE LENGTH
+            # ==================================
+
+            episode_lengths.append(
+                episode_length
+            )
+
+            # ==================================
+            # STORE AVERAGE DRIVING SPEED
+            # ==================================
+
+            average_episode_speed = (
+                episode_speed_sum /
+                max(episode_speed_steps, 1)
+            )
+
+            episode_speeds.append(
+                average_episode_speed
+            )
+
+            # ==================================
+            # STORE COLLISION INFORMATION
+            # ==================================
+
+            episode_collisions.append(
+                int(vehicle.crashed)
+            )
+
+            # ==================================
+            # STORE COLLISION WARNING RATE
+            # ==================================
+
+            collision_warning_rate = (
+                episode_collision_warning_steps /
+                max(episode_length, 1)
+            )
+
+            episode_collision_warnings.append(
+                collision_warning_rate
+            )
+
+            # ==================================
+            # STORE MARGIN WARNING RATE
+            # ==================================
+
+            margin_warning_rate = (
+                episode_margin_warning_steps /
+                max(episode_length, 1)
+            )
+
+            episode_margin_warnings.append(
+                margin_warning_rate
+            )
+
+            # ==================================
+            # STORE COMBINED NEAR-COLLISION RATE
+            # ==================================
+
+            near_collision_rate = (
+                episode_any_warning_steps /
+                max(episode_length, 1)
+            )
+
+            episode_near_collision_warnings.append(
+                near_collision_rate
+            )
+
+            # ==================================
+            # RESET EPISODE STATISTICS
+            # ==================================
+
+            episode_reward = 0.0
+            episode_cost = 0.0
+            episode_length = 0
+
+            episode_speed_sum = 0.0
+            episode_speed_steps = 0
+
+            episode_collision_warning_steps = 0
+            episode_margin_warning_steps = 0
+            episode_any_warning_steps = 0
+
+            observation, info = env.reset()
+
+        else:
+
+            observation = next_observation
+
+    # ==========================================
+    # CALCULATE REWARD ADVANTAGES USING GAE
+    # ==========================================
+
+    reward_advantages = np.zeros(
+        ROLLOUT_STEPS,
+        dtype=np.float32
+    )
+
+    last_gae = 0.0
+
+    for t in reversed(range(ROLLOUT_STEPS)):
+
+        delta = (
+            rewards[t]
+            + GAMMA * next_reward_values[t]
+            - reward_values[t]
+        )
+
+        # Do not propagate GAE across episode boundaries.
+        # Truncated transitions still bootstrap through delta.
+        if done_flags[t]:
+
+            last_gae = delta
+
+        else:
+
+            last_gae = (
+                delta
+                + GAMMA * GAE_LAMBDA * last_gae
+            )
+
+        reward_advantages[t] = last_gae
+
+    reward_returns = (
+        reward_advantages
+        + np.array(reward_values, dtype=np.float32)
+    )
+
+    # ==========================================
+    # CALCULATE COST ADVANTAGES USING GAE
+    # ==========================================
+
+    cost_advantages = np.zeros(
+        ROLLOUT_STEPS,
+        dtype=np.float32
+    )
+
+    last_cost_gae = 0.0
+
+    for t in reversed(range(ROLLOUT_STEPS)):
+
+        cost_delta = (
+            costs[t]
+            + GAMMA * next_cost_values[t]
+            - cost_values[t]
+        )
+
+        # Stop GAE propagation at episode boundaries.
+        # Truncated transitions retain their bootstrap value.
+        if done_flags[t]:
+
+            last_cost_gae = cost_delta
+
+        else:
+
+            last_cost_gae = (
+                cost_delta
+                + GAMMA * GAE_LAMBDA * last_cost_gae
+            )
+
+        cost_advantages[t] = last_cost_gae
+
+    cost_returns = (
+        cost_advantages
+        + np.array(cost_values, dtype=np.float32)
+    )
+
+    # ==========================================
+    # UPDATE LAGRANGE MULTIPLIER
+    # ==========================================
+    mean_rollout_cost = float(np.mean(costs))
+    
+    if smoothed_rollout_cost is None:
+        smoothed_rollout_cost = mean_rollout_cost
+    else:
+        smoothed_rollout_cost = (
+            COST_EMA_ALPHA * smoothed_rollout_cost
+            + (1.0 - COST_EMA_ALPHA) * mean_rollout_cost
+        )
+    
+    constraint_violation = (
+        smoothed_rollout_cost - COST_LIMIT
+    ) / COST_LIMIT
+    
+    # Limit how fast lambda can move when the violation is huge
+    clipped_violation = float(np.clip(
+        constraint_violation,
+        -MAX_RELATIVE_VIOLATION,
+        MAX_RELATIVE_VIOLATION
+    ))
+    
+    if update <= LAMBDA_WARMUP_UPDATES:
+        # Warm-up: plain PPO on reward while the agent learns to drive
+        lagrange_multiplier = 0.0
+    else:
+        lagrange_multiplier = float(np.clip(
+            lagrange_multiplier
+            + LAGRANGE_LR * clipped_violation,
+            0.0,
+            MAX_LAMBDA
+        ))
+
+    # ==========================================
+    # TRACK LAGRANGIAN STATISTICS
+    # ==========================================
+
+    lambda_history.append(
+        lagrange_multiplier
+    )
+
+    rollout_cost_history.append(
+        mean_rollout_cost
+    )
+
+    smoothed_cost_history.append(
+        smoothed_rollout_cost
+    )
+
+    safety_violation_history.append(
+        int(smoothed_rollout_cost > COST_LIMIT)
+    )
+
+    # ==========================================
+    # CONVERT ROLLOUT TO TENSORS
+    # ==========================================
+
+    observations_tensor = to_tensor(
+        observations
+    )
+
+    actions_tensor = torch.as_tensor(
+        actions,
+        dtype=torch.long,
+        device=device
+    )
+
+    old_log_probs_tensor = to_tensor(
+        log_probs
+    )
+
+    reward_returns_tensor = to_tensor(
+        reward_returns
+    )
+
+    cost_returns_tensor = to_tensor(
+        cost_returns
+    )
+
+    # ==========================================
+    # CALCULATE COMBINED LAGRANGIAN ADVANTAGES
+    # ==========================================
+    # Normalize reward advantages; only center cost advantages
+    # so the safety penalty keeps its natural scale.
+    normalized_reward_advantages = (
+        reward_advantages - reward_advantages.mean()
+    ) / (reward_advantages.std() + 1e-8)
+    
+    centered_cost_advantages = (
+        cost_advantages - cost_advantages.mean()
+    )
+    
+    lagrangian_advantages = (
+        normalized_reward_advantages
+        - lagrange_multiplier * centered_cost_advantages
+    ) / (1.0 + lagrange_multiplier)
+    
+    lagrangian_advantages_tensor = to_tensor(
+        lagrangian_advantages
+    )
+
+    # ==========================================
+    # PPO-LAGRANGIAN OPTIMIZATION
+    # ==========================================
+
+    approx_kls = []
+    clip_fractions = []
+
+    policy_losses = []
+    reward_value_losses = []
+    cost_value_losses = []
+
+    indices = np.arange(
+        ROLLOUT_STEPS
+    )
+
+    for epoch in range(UPDATE_EPOCHS):
+
+        np.random.shuffle(indices)
+
+        for start in range(
+            0,
+            ROLLOUT_STEPS,
+            BATCH_SIZE
+        ):
+
+            end = min(
+                start + BATCH_SIZE,
+                ROLLOUT_STEPS
+            )
+
+            batch_indices = indices[start:end]
+
+            batch_observations = observations_tensor[
+                batch_indices
+            ]
+
+            batch_actions = actions_tensor[
+                batch_indices
+            ]
+
+            batch_old_log_probs = old_log_probs_tensor[
+                batch_indices
+            ]
+
+            batch_lagrangian_advantages = (
+                lagrangian_advantages_tensor[batch_indices]
+            )
+
+            batch_reward_returns = (
+                reward_returns_tensor[batch_indices]
+            )
+
+            batch_cost_returns = (
+                cost_returns_tensor[batch_indices]
+            )
+
+            # ==================================
+            # FORWARD PASS
+            # ==================================
+
+            (
+                _,
+                new_log_probs,
+                entropy,
+                predicted_reward_values,
+                predicted_cost_values
+            ) = agent.get_action_and_value(
+                batch_observations,
+                batch_actions
+            )
+
+            # ==================================
+            # IMPORTANCE SAMPLING RATIO
+            # ==================================
+
+            log_ratio = (
+                new_log_probs - batch_old_log_probs
+            )
+
+            ratio = torch.exp(log_ratio)
+
+            with torch.no_grad():
+
+                approx_kl = (
+                    (ratio - 1.0) - log_ratio
+                ).mean()
+
+                clip_fraction = (
+                    torch.abs(ratio - 1.0)
+                    > CLIP_EPSILON
+                ).float().mean()
+
+            approx_kls.append(
+                approx_kl.item()
+            )
+
+            clip_fractions.append(
+                clip_fraction.item()
+            )
+
+            # ==================================
+            # CLIPPED LAGRANGIAN SURROGATE
+            # ==================================
+
+            surrogate_1 = (
+                ratio * batch_lagrangian_advantages
+            )
+
+            surrogate_2 = (
+                torch.clamp(
+                    ratio,
+                    1.0 - CLIP_EPSILON,
+                    1.0 + CLIP_EPSILON
+                ) * batch_lagrangian_advantages
+            )
+
+            policy_loss = -torch.min(
+                surrogate_1,
+                surrogate_2
+            ).mean()
+
+            # ==================================
+            # ENTROPY REGULARIZATION
+            # ==================================
+
+            entropy_loss = entropy.mean()
+
+            # ==================================
+            # REWARD CRITIC LOSS
+            # ==================================
+
+            reward_value_loss = nn.functional.smooth_l1_loss(
+                predicted_reward_values,
+                batch_reward_returns
+            )
+
+            # ==================================
+            # COST CRITIC LOSS
+            # ==================================
+
+            cost_value_loss = nn.functional.smooth_l1_loss(
+                predicted_cost_values,
+                batch_cost_returns
+            )
+
+            # ==================================
+            # TOTAL LOSS
+            # ==================================
+
+            loss = (
+                policy_loss
+                - ENTROPY_COEF * entropy_loss
+                + VALUE_COEF * reward_value_loss
+                + COST_VALUE_COEF * cost_value_loss
+            )
+
+            # ==================================
+            # BACKPROPAGATION
+            # ==================================
+
+            optimizer.zero_grad()
+
+            loss.backward()
+
+            nn.utils.clip_grad_norm_(
+                agent.parameters(),
+                MAX_GRAD_NORM
+            )
+
+            optimizer.step()
+
+            # ==================================
+            # STORE OPTIMIZATION STATISTICS
+            # ==================================
+
+            policy_losses.append(
+                policy_loss.item()
+            )
+
+            reward_value_losses.append(
+                reward_value_loss.item()
+            )
+
+            cost_value_losses.append(
+                cost_value_loss.item()
+            )
+
+    # ==========================================
+    # SAVE MODEL CHECKPOINTS
+    # ==========================================
+
+    if update % 10 == 0:
+
+        checkpoint_path = (
+            f"models/lagrange_ppo_checkpoint_{update}.pth"
+        )
+
+        torch.save(
+            {
+                "model_state_dict": agent.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+
+                "observation_shape": observation_shape,
+                "action_dim": action_dim,
+
+                "seed": SEED,
+                "update": update,
+                "global_step": global_step,
+
+                "lagrange_multiplier": lagrange_multiplier,
+                "smoothed_rollout_cost": smoothed_rollout_cost,
+                "cost_limit": COST_LIMIT,
+
+                "episode_rewards": episode_rewards,
+                "episode_costs": episode_costs,
+                "episode_cost_rates": episode_cost_rates,
+
+                "episode_collisions": episode_collisions,
+                "episode_collision_warnings": episode_collision_warnings,
+                "episode_margin_warnings": episode_margin_warnings,
+                "episode_near_collision_warnings": episode_near_collision_warnings,
+
+                "lambda_history": lambda_history,
+                "rollout_cost_history": rollout_cost_history,
+                "smoothed_cost_history": smoothed_cost_history
+            },
+            checkpoint_path
+        )
+
+        print(
+            f"Checkpoint saved: {checkpoint_path}"
+        )
+
+    # ==========================================
+    # TRAINING PROGRESS
+    # ==========================================
+
+    if len(episode_rewards) > 0:
+
+        recent_rewards = episode_rewards[-100:]
+        recent_lengths = episode_lengths[-100:]
+        recent_speeds = episode_speeds[-100:]
+
+        recent_collisions = episode_collisions[-100:]
+
+        recent_collision_warnings = (
+            episode_collision_warnings[-100:]
+        )
+
+        recent_margin_warnings = (
+            episode_margin_warnings[-100:]
+        )
+
+        recent_near_collisions = (
+            episode_near_collision_warnings[-100:]
+        )
+
+        recent_episode_costs = (
+            episode_cost_rates[-100:]
+        )
+
+        # ==================================
+        # PERFORMANCE METRICS
+        # ==================================
+
+        mean_reward = np.mean(recent_rewards)
+
+        mean_length = np.mean(recent_lengths)
+
+        mean_speed = np.mean(recent_speeds)
+
+        collision_rate = (
+            np.mean(recent_collisions) * 100
+        )
+
+        collision_warning_rate = (
+            np.mean(recent_collision_warnings) * 100
+        )
+
+        margin_warning_rate = (
+            np.mean(recent_margin_warnings) * 100
+        )
+
+        near_collision_rate = (
+            np.mean(recent_near_collisions) * 100
+        )
+
+        mean_episode_cost = np.mean(
+            recent_episode_costs
+        )
+
+        # Percentage of recent episodes whose
+        # average cost per timestep exceeds budget
+        episode_safety_violation_rate = (
+            np.mean(
+                np.array(recent_episode_costs) > COST_LIMIT
+            ) * 100
+        )
+
+        # ==================================
+        # PRINT TRAINING PROGRESS
+        # ==================================
+
+        print("\n" + "=" * 60)
+
+        print(
+            f"Update: {update}/{num_updates}"
+        )
+
+        print(
+            f"Timesteps: {global_step}"
+        )
+
+        print(
+            f"Completed Episodes: {episode_count}"
+        )
+
+        print("-" * 60)
+
+        print(
+            f"Mean Reward (last 100): {mean_reward:.3f}"
+        )
+
+        print(
+            f"Mean Episode Length: {mean_length:.2f}"
+        )
+
+        print(
+            f"Mean Driving Speed: {mean_speed:.2f}"
+        )
+
+        print("-" * 60)
+
+        print(
+            f"Collision Rate: {collision_rate:.2f}%"
+        )
+
+        print(
+            f"Collision Warning Rate: {collision_warning_rate:.2f}%"
+        )
+
+        print(
+            f"Collision-Margin Warning Rate: {margin_warning_rate:.2f}%"
+        )
+
+        print(
+            f"Combined Near-Collision Warning Rate: {near_collision_rate:.2f}%"
+        )
+
+        print("-" * 60)
+
+        print(
+            f"Mean Rollout Cost: {mean_rollout_cost:.5f}"
+        )
+
+        print(
+            f"Smoothed Rollout Cost: {smoothed_rollout_cost:.5f}"
+        )
+
+        print(
+            f"Mean Episode Cost Rate: {mean_episode_cost:.5f}"
+        )
+
+        print(
+            f"Safety Budget: {COST_LIMIT:.5f}"
+        )
+
+        print(
+            f"Safety Violation Rate: {episode_safety_violation_rate:.2f}%"
+        )
+
+        print("-" * 60)
+
+        print(
+            f"Lagrange Multiplier: {lagrange_multiplier:.5f}"
+        )
+
+        print(
+            f"Constraint Violation: {constraint_violation:.5f}"
+        )
+
+        print("-" * 60)
+
+        print(
+            f"Policy Loss: {np.mean(policy_losses):.5f}"
+        )
+
+        print(
+            f"Reward Value Loss: {np.mean(reward_value_losses):.5f}"
+        )
+
+        print(
+            f"Cost Value Loss: {np.mean(cost_value_losses):.5f}"
+        )
+
+        print(
+            f"Approx KL: {np.mean(approx_kls):.6f}"
+        )
+
+        print(
+            f"Clip Fraction: {np.mean(clip_fractions):.4f}"
+        )
+
+        print("-" * 60)
+
+        print(
+            f"Terminated Episodes: {total_terminated}"
+        )
+
+        print(
+            f"Truncated Episodes: {total_truncated}"
+        )
+
+        print("=" * 60)
+
+    else:
+
+        print(
+            f"Update: {update}/{num_updates} | "
+            f"Timesteps: {global_step} | "
+            f"No completed episodes yet."
+        )
+
+# ==========================================
+# SAVE FINAL TRAINED MODEL
+# ==========================================
+
+torch.save(
+    {
+        "model_state_dict": agent.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+
+        "observation_shape": observation_shape,
+        "action_dim": action_dim,
+
+        "seed": SEED,
+        "total_timesteps": global_step,
+
+        "lagrange_multiplier": lagrange_multiplier,
+        "smoothed_rollout_cost": smoothed_rollout_cost,
+        "cost_limit": COST_LIMIT,
+
+        "episode_rewards": episode_rewards,
+        "episode_costs": episode_costs,
+        "episode_cost_rates": episode_cost_rates,
+
+        "episode_lengths": episode_lengths,
+        "episode_speeds": episode_speeds,
+
+        "episode_collisions": episode_collisions,
+        "episode_collision_warnings": episode_collision_warnings,
+        "episode_margin_warnings": episode_margin_warnings,
+        "episode_near_collision_warnings": episode_near_collision_warnings,
+
+        "lambda_history": lambda_history,
+        "rollout_cost_history": rollout_cost_history,
+        "smoothed_cost_history": smoothed_cost_history,
+        "safety_violation_history": safety_violation_history,
+
+        "update": num_updates
+    },
+    "models/lagrange_ppo.pth"
+)
+
+print("\nLagrangian PPO training completed.")
+
+print(
+    "Final model saved as models/lagrange_ppo.pth"
+)
+
+print(
+    f"Final Lagrange multiplier: {lagrange_multiplier:.5f}"
+)
+
+print(
+    f"Final smoothed safety cost: {smoothed_rollout_cost:.5f}"
+)
+
+env.close()
