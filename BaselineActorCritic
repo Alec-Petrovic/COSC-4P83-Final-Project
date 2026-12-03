@@ -1,0 +1,50 @@
+import torch
+import torch.nn as nn
+from torch.distributions import Categorical
+
+def layer_init(layer, gain=np.sqrt(2)):
+    nn.init.orthogonal_(layer.weight, gain)
+    nn.init.constant_(layer.bias, 0.0)
+    return layer
+
+
+def make_mlp(input_dim, output_dim, output_gain):
+    return nn.Sequential(
+        nn.Flatten(),
+        layer_init(nn.Linear(input_dim, 256)),
+        nn.Tanh(),
+        layer_init(nn.Linear(256, 128)),
+        nn.Tanh(),
+        layer_init(nn.Linear(128, output_dim), gain=output_gain),
+    )
+
+class ActorCritic(nn.Module):
+    def __init__(self, observation_shape, action_dim):
+        super().__init__()
+
+        input_dim = int(
+            torch.tensor(observation_shape).prod().item()
+        )
+
+        # Separate networks, identical in structure and init
+        # to the Lagrangian agent's actor and reward critic
+        self.actor = make_mlp(input_dim, action_dim, output_gain=0.01)
+        self.critic = make_mlp(input_dim, 1, output_gain=1.0)
+
+    def forward(self, observation):
+        return self.actor(observation), self.critic(observation)
+
+    def get_action_and_value(self, observation, action=None):
+        action_logits, state_value = self.forward(observation)
+
+        distribution = Categorical(logits=action_logits)
+
+        if action is None:
+            action = distribution.sample()
+
+        return (
+            action,
+            distribution.log_prob(action),
+            distribution.entropy(),
+            state_value.squeeze(-1),
+        )
