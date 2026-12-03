@@ -1,0 +1,621 @@
+import torch.optim as optim
+import os
+import math
+import random
+
+# ==========================================
+# PPO HYPERPARAMETERS
+# ==========================================
+SEED = 42
+TOTAL_TIMESTEPS = 200_000
+ROLLOUT_STEPS = 2048
+BATCH_SIZE = 256
+UPDATE_EPOCHS = 10
+GAMMA = 0.99
+GAE_LAMBDA = 0.95
+CLIP_EPSILON = 0.2
+ACTOR_CRITIC_LR = 3e-4
+ENTROPY_COEF = 0.01
+VALUE_COEF = 0.25        
+MAX_GRAD_NORM = 1.0      
+
+# ==========================================
+# DEVICE AND RANDOM SEEDS
+# ==========================================
+device = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+
+torch.set_num_threads(1)
+
+print("Using device:", device)
+
+# ==========================================
+# ENVIRONMENT
+# ==========================================
+env = make_environment()
+env.action_space.seed(SEED)
+
+observation_shape = env.observation_space.shape
+action_dim = env.action_space.n
+
+print("Observation shape:", observation_shape)
+print("Number of actions:", action_dim)
+
+assert action_dim == 5, "Expected five discrete actions."
+
+# ==========================================
+# ACTOR-CRITIC NETWORK
+# ==========================================
+agent = ActorCritic(
+    observation_shape,
+    action_dim
+).to(device)
+
+optimizer = optim.Adam(
+    agent.parameters(),
+    lr=ACTOR_CRITIC_LR
+)
+
+# ==========================================
+# HELPER FUNCTION
+# ==========================================
+def to_tensor(array):
+    return torch.as_tensor(
+        np.asarray(array),
+        dtype=torch.float32,
+        device=device
+    )
+
+# ==========================================
+# INITIALIZE ENVIRONMENT AND STATISTICS
+# ==========================================
+observation, info = env.reset(seed=SEED)
+global_step = 0
+episode_count = 0
+
+# Current episode statistics
+episode_reward = 0.0
+episode_length = 0
+episode_speed_sum = 0.0
+episode_speed_steps = 0
+
+episode_collision_warning_steps = 0
+episode_margin_warning_steps = 0
+episode_any_warning_steps = 0
+
+# Historical episode statistics
+episode_rewards = []
+episode_lengths = []
+episode_speeds = []
+episode_collisions = []
+episode_collision_warnings = []
+episode_margin_warnings = []
+episode_near_collision_warnings = []
+
+# Environment termination statistics
+total_terminated = 0
+total_truncated = 0
+
+# ==========================================
+# MODEL CHECKPOINT DIRECTORY
+# ==========================================
+os.makedirs("models", exist_ok=True)
+
+# ==========================================
+# PPO TRAINING LOOP
+# ==========================================
+num_updates = math.ceil(
+    TOTAL_TIMESTEPS / ROLLOUT_STEPS
+)
+
+for update in range(1, num_updates + 1):
+    # ======================================
+    # COLLECT ROLLOUT
+    # ======================================
+    observations = []
+    actions = []
+    log_probs = []
+
+    rewards = []
+    values = []
+    next_values = []
+
+    done_flags = []
+
+    for step in range(ROLLOUT_STEPS):
+        global_step += 1
+
+        obs_tensor = to_tensor(observation).unsqueeze(0)
+
+        with torch.no_grad():
+
+            action, log_prob, entropy, value = (
+                agent.get_action_and_value(obs_tensor)
+            )
+
+        action = int(action.item())
+
+        old_log_prob = float(log_prob.item())
+
+        current_value = float(value.item())
+
+        # ======================================
+        # EXECUTE ACTION
+        # ======================================
+        next_observation, reward, terminated, truncated, info = (
+            env.step(action)
+        )
+        done = terminated or truncated
+        
+        vehicle = env.unwrapped.vehicle
+
+        # ======================================
+        # TRACK SPEED
+        # ======================================
+        episode_speed_sum += vehicle.speed
+        episode_speed_steps += 1
+        
+        # ======================================
+        # DETECT TTC WARNINGS
+        # ======================================
+        # Row 1 represents the actual current ego speed.
+        current_speed_ttc = next_observation[1]
+        
+        # Column 1 represents the current lane.
+        # The observation is recentered after each action.
+        current_lane_ttc = current_speed_ttc[1]
+        
+        # Inspect the first two TTC time bins.
+        collision_warning = np.any(
+            current_lane_ttc[:2] == 1.0
+        )
+        
+        margin_warning = np.any(
+            current_lane_ttc[:2] == 0.5
+        )
+        
+        # ======================================
+        # TRACK SAFETY WARNING FREQUENCIES
+        # ======================================
+        
+        if collision_warning:
+            episode_collision_warning_steps += 1
+        
+        if margin_warning:
+            episode_margin_warning_steps += 1
+        
+        # Count a timestep only once, even if both
+        # types of warning occur simultaneously.
+        if collision_warning or margin_warning:
+            episode_any_warning_steps += 1
+        
+        # ======================================
+        # TRACK EPISODE REWARD AND LENGTH
+        # ======================================
+        episode_reward += reward
+        episode_length += 1
+
+        # ======================================
+        # CALCULATE NEXT STATE VALUE
+        # ======================================
+        with torch.no_grad():
+            if terminated:
+                # True termination:
+                # No future value should be bootstrapped.
+                next_value = 0.0
+            else:
+                # Normal transition OR time-limit truncation:
+                # Bootstrap from the next state.
+                next_obs_tensor = to_tensor(
+                    next_observation
+                ).unsqueeze(0)
+        
+                _, next_state_value = agent(next_obs_tensor)
+        
+                next_value = float(
+                    next_state_value.item()
+                )
+
+        observations.append(observation.copy())
+        actions.append(action)
+        log_probs.append(old_log_prob)
+        rewards.append(float(reward))
+        values.append(current_value)
+        next_values.append(next_value)
+        done_flags.append(done)
+        
+        # ======================================
+        # EPISODE TERMINATION
+        # ======================================
+        if done:
+            episode_count += 1
+
+            # Track termination types
+            if terminated:
+                total_terminated += 1
+            elif truncated:
+                total_truncated += 1
+        
+            # Store episode reward
+            episode_rewards.append(
+                episode_reward
+            )
+        
+            # Store episode length
+            episode_lengths.append(
+                episode_length
+            )
+        
+            # Store average driving speed
+            average_episode_speed = (
+                episode_speed_sum /
+                max(episode_speed_steps, 1)
+            )
+        
+            episode_speeds.append(
+                average_episode_speed
+            )
+        
+            # Store collision information
+            episode_collisions.append(
+                int(vehicle.crashed)
+            )
+        
+            # ==================================
+            # STORE COLLISION WARNING RATE
+            # ==================================
+            
+            collision_warning_rate = (
+                episode_collision_warning_steps /
+                max(episode_length, 1)
+            )
+            
+            episode_collision_warnings.append(
+                collision_warning_rate
+            )
+            
+            # ==================================
+            # STORE MARGIN WARNING RATE
+            # ==================================
+            
+            margin_warning_rate = (
+                episode_margin_warning_steps /
+                max(episode_length, 1)
+            )
+            
+            episode_margin_warnings.append(
+                margin_warning_rate
+            )
+            
+            # ==================================
+            # STORE COMBINED NEAR-COLLISION RATE
+            # ==================================
+            
+            near_collision_rate = (
+                episode_any_warning_steps /
+                max(episode_length, 1)
+            )
+            
+            episode_near_collision_warnings.append(
+                near_collision_rate
+            )
+        
+            # ==================================
+            # RESET EPISODE STATISTICS
+            # ==================================
+            episode_reward = 0.0
+            episode_length = 0
+            episode_speed_sum = 0.0
+            episode_speed_steps = 0
+            episode_collision_warning_steps = 0
+            episode_margin_warning_steps = 0
+            episode_any_warning_steps = 0
+        
+            # Reset environment
+            observation, info = env.reset() 
+        else:
+            observation = next_observation
+
+    # ======================================
+    # CALCULATE ADVANTAGES USING GAE
+    # ==========================================
+    advantages = np.zeros(
+        ROLLOUT_STEPS,
+        dtype=np.float32
+    )
+    
+    last_gae = 0.0
+    
+    for t in reversed(range(ROLLOUT_STEPS)):
+        # Temporal difference residual
+        delta = (
+            rewards[t]
+            + GAMMA * next_values[t]
+            - values[t]
+        )
+    
+        # Stop GAE propagation across episode boundaries.
+        if done_flags[t]:
+            last_gae = delta
+        else:
+            last_gae = (
+                delta
+                + GAMMA * GAE_LAMBDA * last_gae
+            )
+    
+        advantages[t] = last_gae
+    
+    # Calculate value targets
+    returns = advantages + np.array(values)
+
+    # ======================================
+    # CONVERT ROLLOUT TO TENSORS
+    # ======================================
+    observations_tensor = to_tensor(observations)
+
+    actions_tensor = torch.as_tensor(
+        actions,
+        dtype=torch.long,
+        device=device
+    )
+
+    old_log_probs_tensor = to_tensor(log_probs)
+
+    advantages_tensor = to_tensor(advantages)
+
+    returns_tensor = to_tensor(returns)
+
+    advantages_tensor = (
+        advantages_tensor - advantages_tensor.mean()
+    ) / (
+        advantages_tensor.std(unbiased=False) + 1e-8
+    )
+
+    # ======================================
+    # PPO OPTIMIZATION
+    # ======================================
+    # Store PPO diagnostics for this update.
+    approx_kls = []
+    clip_fractions = []
+    
+    indices = np.arange(ROLLOUT_STEPS)
+
+    for epoch in range(UPDATE_EPOCHS):
+        np.random.shuffle(indices)
+
+        for start in range(0, ROLLOUT_STEPS, BATCH_SIZE):
+            end = min(start + BATCH_SIZE, ROLLOUT_STEPS)
+
+            batch_indices = indices[start:end]
+            
+            batch_observations = observations_tensor[
+                batch_indices
+            ]
+
+            batch_actions = actions_tensor[
+                batch_indices
+            ]
+
+            batch_old_log_probs = old_log_probs_tensor[
+                batch_indices
+            ]
+
+            batch_advantages = advantages_tensor[
+                batch_indices
+            ]
+
+            batch_returns = returns_tensor[
+                batch_indices
+            ]
+
+            # ==================================
+            # FORWARD PASS
+            # ==================================
+            _, new_log_probs, entropy, predicted_values = (
+                agent.get_action_and_value(
+                    batch_observations,
+                    batch_actions
+                )
+            )
+
+            # ==================================
+            # IMPORTANCE SAMPLING RATIO
+            # ==================================
+            # Calculate probability ratio
+            log_ratio = new_log_probs - batch_old_log_probs
+            ratio = torch.exp(log_ratio)
+
+            # PPO diagnostics
+            with torch.no_grad():
+                approx_kl = (
+                    (ratio - 1.0) - log_ratio
+                ).mean()
+            
+                clip_fraction = (
+                    torch.abs(ratio - 1.0) > CLIP_EPSILON
+                ).float().mean()
+
+            # Record diagnostics
+            approx_kls.append(approx_kl.item())
+            clip_fractions.append(clip_fraction.item())
+
+            # ==================================
+            # CLIPPED SURROGATE OBJECTIVE
+            # ==================================
+            surrogate_1 = (
+                ratio * batch_advantages
+            )
+
+            surrogate_2 = (
+                torch.clamp(
+                    ratio,
+                    1.0 - CLIP_EPSILON,
+                    1.0 + CLIP_EPSILON
+                ) * batch_advantages
+            )
+
+            policy_loss = -torch.min(
+                surrogate_1,
+                surrogate_2
+            ).mean()
+
+            # ==================================
+            # ENTROPY REGULARIZATION
+            # ==================================
+            entropy_loss = entropy.mean()
+
+            # ==================================
+            # VALUE FUNCTION LOSS
+            # ==================================
+            value_loss = nn.functional.smooth_l1_loss(
+                predicted_values,
+                batch_returns
+            )
+
+            # ==================================
+            # TOTAL LOSS
+            # ==================================
+            loss = (
+                policy_loss
+                - ENTROPY_COEF * entropy_loss
+                + VALUE_COEF * value_loss
+            )
+
+            # ==================================
+            # BACKPROPAGATION
+            # ==================================
+            optimizer.zero_grad()
+
+            loss.backward()
+
+            nn.utils.clip_grad_norm_(
+                agent.parameters(),
+                MAX_GRAD_NORM
+            )
+
+            optimizer.step()
+
+    # ==========================================
+    # SAVE MODEL CHECKPOINTS
+    # ==========================================
+    if update % 10 == 0:
+        checkpoint_path = (
+            f"models/ppo_checkpoint_{update}.pth"
+        )
+    
+        torch.save(
+            {
+                "model_state_dict": agent.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "observation_shape": observation_shape,
+                "action_dim": action_dim,
+                "seed": SEED,
+                "update": update,
+                "global_step": global_step
+            },
+            checkpoint_path
+        )
+    
+        print(
+            f"Checkpoint saved: {checkpoint_path}"
+        )
+    
+    # ==========================================
+    # TRAINING PROGRESS
+    # ==========================================
+    if len(episode_rewards) > 0:
+        # Last 100 completed episodes
+        recent_rewards = episode_rewards[-100:]
+        recent_lengths = episode_lengths[-100:]
+        recent_speeds = episode_speeds[-100:]
+        recent_collisions = episode_collisions[-100:]
+        recent_collision_warnings = episode_collision_warnings[-100:]
+        recent_margin_warnings = episode_margin_warnings[-100:]
+        recent_near_collisions = (
+            episode_near_collision_warnings[-100:]
+        )
+    
+        # Calculate metrics
+        mean_reward = np.mean(recent_rewards)
+        mean_length = np.mean(recent_lengths)
+        mean_speed = np.mean(recent_speeds)
+    
+        collision_rate = np.mean(recent_collisions) * 100
+    
+        collision_warning_rate = (
+            np.mean(recent_collision_warnings) * 100
+        )
+        
+        margin_warning_rate = (
+            np.mean(recent_margin_warnings) * 100
+        )
+
+        near_collision_rate = (
+            np.mean(recent_near_collisions) * 100
+        )
+    
+        print("\n" + "=" * 50)
+        print(f"Update: {update}/{num_updates}")
+        print(f"Timesteps: {global_step}")
+        print(f"Completed Episodes: {episode_count}")
+        print("-" * 50)
+        print(f"Mean Reward (last 100): {mean_reward:.3f}")
+        print(f"Mean Episode Length: {mean_length:.2f}")
+        print(f"Mean Driving Speed: {mean_speed:.2f}")
+        print(f"Collision Rate: {collision_rate:.2f}%")
+        print(f"Collision Warning Rate: {collision_warning_rate:.2f}%")
+        print(f"Collision-Margin Warning Rate: {margin_warning_rate:.2f}%")
+        print(
+            f"Combined Near-Collision Warning Rate: {near_collision_rate:.2f}%"
+        )
+
+        # PPO diagnostics
+        print(f"Approx KL: {np.mean(approx_kls):.6f}")
+        print(f"Clip Fraction: {np.mean(clip_fractions):.4f}")
+        print("-" * 50)
+        print(f"Terminated Episodes: {total_terminated}")
+        print(f"Truncated Episodes: {total_truncated}")
+        print("=" * 50)
+    else:
+        print(
+            f"Update: {update}/{num_updates} | "
+            f"Timesteps: {global_step} | "
+            f"No completed episodes yet."
+        )
+
+# ==========================================
+# SAVE FINAL TRAINED MODEL
+# ==========================================
+
+torch.save(
+    {
+        "model_state_dict": agent.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "observation_shape": observation_shape,
+        "action_dim": action_dim,
+        "seed": SEED,
+        "total_timesteps": global_step,
+        "episode_rewards": episode_rewards,
+        "episode_lengths": episode_lengths,
+        "episode_speeds": episode_speeds,
+        "episode_collisions": episode_collisions,
+        "episode_collision_warnings": episode_collision_warnings,
+        "episode_margin_warnings": episode_margin_warnings,
+        "episode_near_collision_warnings": episode_near_collision_warnings,
+        "update": num_updates
+    },
+    "models/ppo_baseline.pth"
+)
+
+print("\nTraining completed.")
+print("Final model saved as models/ppo_baseline.pth")
+
+env.close()
