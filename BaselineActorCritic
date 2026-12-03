@@ -48,3 +48,35 @@ class ActorCritic(nn.Module):
             distribution.entropy(),
             state_value.squeeze(-1),
         )
+
+#Below network architecture very similar to one above, but networks are passed an
+#additional context vector along with the observation for Context-conditioned algorithms
+class ContextActorCritic(nn.Module):
+    def __init__(self, observation_shape, action_dim, context_dim):
+        super().__init__()
+        observation_dim = int(
+            torch.tensor(observation_shape).prod().item()
+        )
+        combined_input_dim = observation_dim + context_dim
+
+        # Separate actor and critic, retaining the supplied network architecture.
+        self.actor = make_mlp(combined_input_dim, action_dim, output_gain=0.01)
+        self.critic = make_mlp(combined_input_dim, 1, output_gain=1.0)
+
+    def forward(self, observation, context):
+        observation = observation.reshape(observation.shape[0], -1)
+        context = context.reshape(context.shape[0], -1)
+        conditioned_input = torch.cat([observation, context], dim=1)
+        return self.actor(conditioned_input), self.critic(conditioned_input)
+
+    def get_action_and_value(self, observation, context, action=None):
+        action_logits, state_value = self.forward(observation, context)
+        distribution = Categorical(logits=action_logits)
+        if action is None:
+            action = distribution.sample()
+        return (
+            action,
+            distribution.log_prob(action),
+            distribution.entropy(),
+            state_value.squeeze(-1),
+        )
