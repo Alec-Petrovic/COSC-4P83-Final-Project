@@ -1,0 +1,35 @@
+class LagrangianActorCritic(nn.Module):
+    def __init__(self, observation_shape, action_dim):
+        super().__init__()
+
+        input_dim = int(
+            torch.tensor(observation_shape).prod().item()
+        )
+
+        # Three fully separate networks: no gradient interference
+        self.actor = make_mlp(input_dim, action_dim, output_gain=0.01)
+        self.reward_critic = make_mlp(input_dim, 1, output_gain=1.0)
+        self.cost_critic = make_mlp(input_dim, 1, output_gain=1.0)
+
+    def forward(self, observation):
+        return (
+            self.actor(observation),
+            self.reward_critic(observation),
+            self.cost_critic(observation),
+        )
+
+    def get_action_and_value(self, observation, action=None):
+        action_logits, reward_value, cost_value = self.forward(observation)
+
+        distribution = Categorical(logits=action_logits)
+
+        if action is None:
+            action = distribution.sample()
+
+        return (
+            action,
+            distribution.log_prob(action),
+            distribution.entropy(),
+            reward_value.squeeze(-1),
+            cost_value.squeeze(-1),
+        )
