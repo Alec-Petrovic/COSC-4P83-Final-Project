@@ -2,6 +2,70 @@ import gymnasium as gym
 import highway_env
 import numpy as np
 
+"""
+Below explains our 3x3x5 binary grid observation (state space is 2^45). 
+
+First value (axis 0) is speed levels (V = 3). The agent can either travel 20 meters/second (m/s),
+25 m/s, or 30/ms. Speeds are clamped at a min of 20/ms, and a max of 30 m/s
+    Agents Current speed       Index 0 (SLOWER action)      Index 1 (CURRENT action)     Index 2 (FASTER ACTION)
+    at 20 m/s (min)            20 m/s (clamped at this val) 20 m/s                       25 m/s
+    at 25 m/s                  20 m/s                       25 m/s                       30 m/s
+    at 30 m/s (max)            25 m/s                       30 m/s                       30 m/s (clamped at this val)
+
+Second value (axis 1) are the lanes immediately around the vehicle. 
+    Index 0: lane_index - 1 (this is the oncoming traffic lange when vehicle is in right lane)
+    Index 1: current lane (lane_index)
+    Index 2: right lane (lane_index + 1)
+    Because the two-way-v0 environment we are using within HighwayEnv only has two lanes (instead of 3),
+    whichever side of off-road depending on the current lane the agent is in is padded with 1.0 across the
+    entire array to let the agent know this is off roading
+
+Third value (axis 2) represents predictions as to if the vehicle is predicted to crash, and in how many 
+seconds it is predicted to crash. These predictions look up to "horizon" seconds (below see that horizon is 5, 
+so it looks 5 seconds in advance to predict if the agent will crash sometime in 1-5 seconds).
+When calculating the velocity, it is assumed that all vehicles maintain its current speed and stay in its
+current lane when calculating these collision predictions. For each (speed, lane) pair, it calculates the exact
+time t until the agent vehicle coordinates overlap with another vehicle coordinates in that lane.
+
+One-hot encoding:
+    If a collision is predicted at time t < 5s, the corresponding time bin (floor_function[t]) is 
+    set to 1.0
+    If no collision occurs within the 5-second horizon, all 5 time bins for that (speed,lane) is 0.0
+    If the lane does not exist (e.g., right lane when already in rightmost lane), all bins are filled with 
+    1.0 to indicate this
+
+Example: Suppose agent is in the right lane (lane 1) at the middle speed setting (speed_index = 1). 
+A slow car is ahead of the agent. At the agents current speed it will hit this car in 3.2 seconds. If
+the agent speeds up, it will hit this car in 1.8 seconds. 
+An oncoming car is approaching in the lect lane (lane 0). If the agent overtakes at this current speed, it will
+collide in 2.4 seconds.
+No right lane here because agent is already in right-most lane
+
+The obs[1] slice, looking at agents current speed, looks like this:
+
+Lane index       Meaning          0-1s    1-2s    2-3s    3-4s    4-5s    Interpretation
+obs[1, 0, :]     Left (oncoming)  0       0       1       0       0       Head on collision in 2-3s if we overtake
+obs[1, 1, :]     current lane     0       0       0       1       0       Rear end collision in 3-4s if agent stays in current lane
+obs[1, 2, :]     right (off-road) 1       1       1       1       1       All 1's represent further right lane does not exist
+
+However, obs[0, 1, :] (slowing down in agents current lane) might become [0, 0, 0, 0, 0] telling the
+agent that SLOWER action is the only collision-free option right now.
+
+Below is an example of an observation
+
+array([[[0., 0., 0., 0., 0.],   # Speed 0 (Slower): Left lane (oncoming) -> clear
+    [0., 0., 0., 0., 0.],   # Speed 0 (Slower): Current lane          -> clear
+    [1., 1., 1., 1., 1.]],  # Speed 0 (Slower): Right lane            -> off-road
+
+    [[0., 0., 1., 0., 0.],   # Speed 1 (Current): Left lane (oncoming) -> crash in 2-3s
+    [0., 0., 0., 1., 0.],   # Speed 1 (Current): Current lane          -> crash in 3-4s
+    [1., 1., 1., 1., 1.]],  # Speed 1 (Current): Right lane            -> off-road
+
+    [[0., 1., 0., 0., 0.],   # Speed 2 (Faster): Left lane (oncoming) -> crash in 1-2s
+    [0., 1., 0., 0., 0.],   # Speed 2 (Faster): Current lane          -> crash in 1-2s
+    [1., 1., 1., 1., 1.]]], dtype=float32)
+"""
+
 def make_environment(render_mode=None): #Create and return our driving environment
     config = { #Env config
         "observation": { #Observation returned to agent
