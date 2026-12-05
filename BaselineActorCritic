@@ -2,81 +2,46 @@ import torch
 import torch.nn as nn
 from torch.distributions import Categorical
 
-def layer_init(layer, gain=np.sqrt(2)):
-    nn.init.orthogonal_(layer.weight, gain)
-    nn.init.constant_(layer.bias, 0.0)
-    return layer
+def layer_init(layer, gain=np.sqrt(2)): #Defines a function to initialize a neural network layer. Gain controls the scale of the initial weights
+    nn.init.orthogonal_(layer.weight, gain) #Initializes the layer's weights using orthogonal initialization, scaled by the specified gain
+    nn.init.constant_(layer.bias, 0.0) #Initializes all biases to zero
+    return layer #Returns the initialized layer so it can be used in the network
 
+def make_mlp(input_dim, output_dim, output_gain): #Defines a function that creates a multilayer perceptron
+    return nn.Sequential( #Combines multiple neural network layers into one sequential model
+        nn.Flatten(), #Flattens the input observation into a one-dimensional vector so it can be processed by Linear layers
+        layer_init(nn.Linear(input_dim, 256)), #Creates a fully connected layer that maps the input features to 256 neurons and initializes its weights
+        nn.Tanh(), #Applies the Tanh activation function, which squashes values into the range [-1, 1]
+        layer_init(nn.Linear(256, 128)), #Creates another fully connected layer that maps the 256 neurons to 128 neurons
+        nn.Tanh(), #Applies Tanh activation again to introduce non-linearity
+        layer_init(nn.Linear(128, output_dim), gain=output_gain), #Creates the output layer, mapping 128 neurons to the required number of outputs
+    ) #Returns the sequential neural network
 
-def make_mlp(input_dim, output_dim, output_gain):
-    return nn.Sequential(
-        nn.Flatten(),
-        layer_init(nn.Linear(input_dim, 256)),
-        nn.Tanh(),
-        layer_init(nn.Linear(256, 128)),
-        nn.Tanh(),
-        layer_init(nn.Linear(128, output_dim), gain=output_gain),
-    )
+class ActorCritic(nn.Module): #Defines an Actor-Critic neural network by inheriting from PyTorch's base neural network class
+    def __init__(self, observation_shape, action_dim): #Constructor that receives the observation dimensions and number of possible actions
+        super().__init__() #Initializes the parent nn.Module class so PyTorch can track the network's layers and parameters
 
-class ActorCritic(nn.Module):
-    def __init__(self, observation_shape, action_dim):
-        super().__init__()
+        input_dim = int( #Calculates the total number of input features by multiplying all observation dimensions together.
+            torch.tensor(observation_shape).prod().item() #Converts the observation shape into a tensor, multiplies its dimensions, and extracts the result as a regular Python number
+        ) #Finishes calculating the flattened input dimension.
 
-        input_dim = int(
-            torch.tensor(observation_shape).prod().item()
-        )
+        self.actor = make_mlp(input_dim, action_dim, output_gain=0.01) #Creates the Actor network, which outputs one logit for each possible action; the small gain helps start with a near-uniform action distribution
+        self.critic = make_mlp(input_dim, 1, output_gain=1.0) #Creates the Critic network, which outputs a single estimated value for the current state
 
-        # Separate networks, identical in structure and init
-        # to the Lagrangian agent's actor and reward critic
-        self.actor = make_mlp(input_dim, action_dim, output_gain=0.01)
-        self.critic = make_mlp(input_dim, 1, output_gain=1.0)
+    def forward(self, observation): #Defines the forward pass, determining how observations move through the network
+        return self.actor(observation), self.critic(observation) #Passes the observation through both networks and returns the action logits and estimated state value
 
-    def forward(self, observation):
-        return self.actor(observation), self.critic(observation)
+    def get_action_and_value(self, observation, action=None): #Defines a function that gets an action, its log probability, the policy entropy, and the estimated state value
+        action_logits, state_value = self.forward(observation) #Runs the observation through the Actor and Critic to obtain action logits and a state value estimate
 
-    def get_action_and_value(self, observation, action=None):
-        action_logits, state_value = self.forward(observation)
+        distribution = Categorical(logits=action_logits) #Converts the Actor's logits into a categorical probability distribution over the available discrete actions
 
-        distribution = Categorical(logits=action_logits)
+        if action is None: #Checks whether an action was provided; if not, the network needs to select one
+            action = distribution.sample() #Randomly samples an action according to the probabilities produced by the Actor
 
-        if action is None:
-            action = distribution.sample()
-
-        return (
-            action,
-            distribution.log_prob(action),
-            distribution.entropy(),
-            state_value.squeeze(-1),
-        )
-
-#Below network architecture very similar to one above, but networks are passed an
-#additional context vector along with the observation for Context-conditioned algorithms
-class ContextActorCritic(nn.Module):
-    def __init__(self, observation_shape, action_dim, context_dim):
-        super().__init__()
-        observation_dim = int(
-            torch.tensor(observation_shape).prod().item()
-        )
-        combined_input_dim = observation_dim + context_dim
-
-        # Separate actor and critic, retaining the supplied network architecture.
-        self.actor = make_mlp(combined_input_dim, action_dim, output_gain=0.01)
-        self.critic = make_mlp(combined_input_dim, 1, output_gain=1.0)
-
-    def forward(self, observation, context):
-        observation = observation.reshape(observation.shape[0], -1)
-        context = context.reshape(context.shape[0], -1)
-        conditioned_input = torch.cat([observation, context], dim=1)
-        return self.actor(conditioned_input), self.critic(conditioned_input)
-
-    def get_action_and_value(self, observation, context, action=None):
-        action_logits, state_value = self.forward(observation, context)
-        distribution = Categorical(logits=action_logits)
-        if action is None:
-            action = distribution.sample()
-        return (
-            action,
-            distribution.log_prob(action),
-            distribution.entropy(),
-            state_value.squeeze(-1),
-        )
+        return ( #Returns all information needed by the PPO algorithm.
+            action, #The selected action.
+            distribution.log_prob(action), #The logarithm of the probability assigned to the selected action; used when calculating the PPO policy loss
+            distribution.entropy(), #Measures the randomness of the action distribution; used as an entropy bonus to encourage exploration
+            state_value.squeeze(-1), #Returns the Critic's estimated state value, removing the final dimension of size 1
+        ) #Finishes returning the four outputs
