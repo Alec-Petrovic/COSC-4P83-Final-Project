@@ -1,1179 +1,1118 @@
-# ==========================================
-# PPO-LAGRANGIAN HYPERPARAMETERS
-# ==========================================
-
-SEED = 42
-
-TOTAL_TIMESTEPS = 200_000
-ROLLOUT_STEPS = 2048
-BATCH_SIZE = 256
-UPDATE_EPOCHS = 10
-
-GAMMA = 0.99
-GAE_LAMBDA = 0.95
-CLIP_EPSILON = 0.2
-
-ACTOR_CRITIC_LR = 3e-4
-ENTROPY_COEF = 0.01
-
-VALUE_COEF = 0.25
-COST_VALUE_COEF = 0.25
-MAX_GRAD_NORM = 1.0
-
-# ==========================================
-# LAGRANGIAN HYPERPARAMETERS
-# ==========================================
-INITIAL_LAMBDA = 0.0
-LAGRANGE_LR = 0.05
-MAX_LAMBDA = 3.0
-COST_EMA_ALPHA = 0.5
-COST_LIMIT = 0.05
-
-# Keep lambda at 0 until the agent has learned basic crash avoidance
-LAMBDA_WARMUP_UPDATES = 40
-# Cap on the relative violation used in the lambda update
-MAX_RELATIVE_VIOLATION = 2.0
-
-# ==========================================
-# SAFETY COST WEIGHTS
-# ==========================================
-COLLISION_COST = 5.0
-NEAR_COLLISION_COST = 0.25 
-MARGIN_COST = 0.1      
-
-# ==========================================
-# DEVICE AND RANDOM SEEDS
-# ==========================================
-
-device = torch.device(
-    "cuda" if torch.cuda.is_available() else "cpu"
-)
-
-random.seed(SEED)
-np.random.seed(SEED)
-torch.manual_seed(SEED)
-
-if torch.cuda.is_available():
-    torch.cuda.manual_seed_all(SEED)
-
-torch.set_num_threads(1)
-
-print("Using device:", device)
-
-# ==========================================
-# ENVIRONMENT
-# ==========================================
-
-env = make_environment()
-env.action_space.seed(SEED)
-
-observation_shape = env.observation_space.shape
-action_dim = env.action_space.n
-
-print("Observation shape:", observation_shape)
-print("Number of actions:", action_dim)
-
-assert action_dim == 5, "Expected five discrete actions."
-
-# ==========================================
-# ACTOR-CRITIC NETWORK
-# ==========================================
-
-agent = LagrangianActorCritic(
-    observation_shape,
-    action_dim
-).to(device)
-
-optimizer = optim.Adam(
-    agent.parameters(),
-    lr=ACTOR_CRITIC_LR
-)
-
-# ==========================================
-# LAGRANGE MULTIPLIER
-# ==========================================
-
-lagrange_multiplier = INITIAL_LAMBDA
-
-# Exponential moving average of rollout safety cost
-smoothed_rollout_cost = None
-
-# ==========================================
-# HELPER FUNCTION
-# ==========================================
-
-def to_tensor(array):
-
-    return torch.as_tensor(
-        np.asarray(array),
-        dtype=torch.float32,
-        device=device
-    )
-
-# ==========================================
-# INITIALIZE ENVIRONMENT AND STATISTICS
-# ==========================================
-
-observation, info = env.reset(seed=SEED)
-
-global_step = 0
-episode_count = 0
-
-# ==========================================
-# CURRENT EPISODE STATISTICS
-# ==========================================
-
-episode_reward = 0.0
-episode_cost = 0.0
-episode_length = 0
-
-episode_speed_sum = 0.0
-episode_speed_steps = 0
-
-episode_collision_warning_steps = 0
-episode_margin_warning_steps = 0
-episode_any_warning_steps = 0
-
-# ==========================================
-# HISTORICAL EPISODE STATISTICS
-# ==========================================
-
-episode_rewards = []
-episode_costs = []
-episode_cost_rates = []
-
-episode_lengths = []
-episode_speeds = []
-
-episode_collisions = []
-
-episode_collision_warnings = []
-episode_margin_warnings = []
-episode_near_collision_warnings = []
-
-# ==========================================
-# ENVIRONMENT TERMINATION STATISTICS
-# ==========================================
-
-total_terminated = 0
-total_truncated = 0
-
-# ==========================================
-# LAGRANGIAN STATISTICS
-# ==========================================
-
-lambda_history = []
-rollout_cost_history = []
-smoothed_cost_history = []
-safety_violation_history = []
-
-# ==========================================
-# MODEL CHECKPOINT DIRECTORY
-# ==========================================
-
-os.makedirs("models", exist_ok=True)
-
-# ==========================================
-# PPO-LAGRANGIAN TRAINING LOOP
-# ==========================================
-
-num_updates = math.ceil(
-    TOTAL_TIMESTEPS / ROLLOUT_STEPS
-)
-
-for update in range(1, num_updates + 1):
-
-    # ======================================
-    # COLLECT ROLLOUT
-    # ======================================
-
-    observations = []
-    actions = []
-    log_probs = []
-
-    rewards = []
-    costs = []
-
-    reward_values = []
-    cost_values = []
-
-    next_reward_values = []
-    next_cost_values = []
-
-    done_flags = []
-
-    for step in range(ROLLOUT_STEPS):
-
-        global_step += 1
-
-        obs_tensor = to_tensor(
-            observation
-        ).unsqueeze(0)
-
-        with torch.no_grad():
-
-            (
-                action,
-                log_prob,
-                entropy,
-                reward_value,
-                cost_value
-            ) = agent.get_action_and_value(obs_tensor)
-
-        action = int(action.item())
-
-        old_log_prob = float(log_prob.item())
-
-        current_reward_value = float(
-            reward_value.item()
-        )
-
-        current_cost_value = float(
-            cost_value.item()
-        )
-
-        # ======================================
-        # EXECUTE ACTION
-        # ======================================
-
-        (
-            next_observation,
-            reward,
-            terminated,
-            truncated,
-            info
-        ) = env.step(action)
-
-        done = terminated or truncated
-
-        vehicle = env.unwrapped.vehicle
-
-        # ======================================
-        # TRACK SPEED
-        # ======================================
-
-        episode_speed_sum += vehicle.speed
-        episode_speed_steps += 1
-
-        # ======================================
-        # DETECT TTC WARNINGS
-        # ======================================
+#==========================================
+#PPO-LAGRANGIAN HYPERPARAMETERS
+#==========================================
+SEED = 42 #Sets SEED for use in the training process
+
+TOTAL_TIMESTEPS = 200_000 #Sets TOTAL TIMESTEPS for use in the training process
+ROLLOUT_STEPS = 2048 #Sets ROLLOUT STEPS for use in the training process
+BATCH_SIZE = 256 #Sets BATCH SIZE for use in the training process
+UPDATE_EPOCHS = 10 #Sets UPDATE EPOCHS for use in the training process
+
+GAMMA = 0.99 #Sets GAMMA for use in the training process
+GAE_LAMBDA = 0.95 #Updates the Lagrangian multiplier used to balance reward and safety
+CLIP_EPSILON = 0.2 #Sets CLIP EPSILON for use in the training process
+
+ACTOR_CRITIC_LR = 3e-4 #Sets ACTOR CRITIC LR for use in the training process
+ENTROPY_COEF = 0.01 #Sets ENTROPY COEF for use in the training process
+
+VALUE_COEF = 0.25 #Stores the critic's estimated value for the current or next state
+COST_VALUE_COEF = 0.25 #Calculates or stores the safety-cost measurement
+MAX_GRAD_NORM = 1.0 #Sets MAX GRAD NORM for use in the training process
+
+#==========================================
+#LAGRANGIAN HYPERPARAMETERS
+#==========================================
+INITIAL_LAMBDA = 0.0 #Updates the Lagrangian multiplier used to balance reward and safety
+LAGRANGE_LR = 0.05 #Updates the Lagrangian multiplier used to balance reward and safety
+MAX_LAMBDA = 3.0 #Updates the Lagrangian multiplier used to balance reward and safety
+COST_EMA_ALPHA = 0.5 #Calculates or stores the safety-cost measurement
+COST_LIMIT = 0.05 #Calculates or stores the safety-cost measurement
+
+#Keep lambda at 0 until the agent has learned basic crash avoidance
+LAMBDA_WARMUP_UPDATES = 40 #Updates the Lagrangian multiplier used to balance reward and safety
+#Cap on the relative violation used in the lambda update
+MAX_RELATIVE_VIOLATION = 2.0 #Calculates or stores the safety-cost measurement
+
+#==========================================
+#SAFETY COST WEIGHTS
+#==========================================
+COLLISION_COST = 5.0 #Calculates or stores the safety-cost measurement
+NEAR_COLLISION_COST = 0.25  #Calculates or stores the safety-cost measurement
+MARGIN_COST = 0.1       #Calculates or stores the safety-cost measurement
+
+#==========================================
+#DEVICE AND RANDOM SEEDS
+#==========================================
+device = torch.device( #Selects the available computation device
+    "cuda" if torch.cuda.is_available() else "cpu" #Continues the current operation
+) #Continues the expression or argument list from the surrounding statement
+
+random.seed(SEED) #Continues the current operation
+np.random.seed(SEED) #Continues the current operation
+torch.manual_seed(SEED) #Continues the current operation
+
+if torch.cuda.is_available(): #Checks whether torch.cuda.is_available()
+    torch.cuda.manual_seed_all(SEED) #Continues the current operation
+
+torch.set_num_threads(1) #Continues the current operation
+
+print("Using device:", device) #Displays this information in the training output
+
+#==========================================
+#ENVIRONMENT
+#==========================================
+env = make_environment() #Sets env for use in the training process
+env.action_space.seed(SEED) #Continues the current operation
+
+observation_shape = env.observation_space.shape #Sets observation shape for use in the training process
+action_dim = env.action_space.n #Sets action dim for use in the training process
+
+print("Observation shape:", observation_shape) #Displays this information in the training output
+print("Number of actions:", action_dim) #Displays this information in the training output
+
+assert action_dim == 5, "Expected five discrete actions." #Checks that the environment has the expected configuration
+
+#==========================================
+#ACTOR-CRITIC NETWORK
+#==========================================
+agent = LagrangianActorCritic( #Sets agent for use in the training process
+    observation_shape, #Supplies the next argument or value in the surrounding expression
+    action_dim #Continues the current operation
+).to(device) #Continues the expression or argument list from the surrounding statement
+
+optimizer = optim.Adam( #Sets optimizer for use in the training process
+    agent.parameters(), #Supplies the next argument or value in the surrounding expression
+    lr=ACTOR_CRITIC_LR #Sets lr for use in the training process
+) #Continues the expression or argument list from the surrounding statement
+
+#==========================================
+#LAGRANGE MULTIPLIER
+#==========================================
+lagrange_multiplier = INITIAL_LAMBDA #Updates the Lagrangian multiplier used to balance reward and safety
+
+#Exponential moving average of rollout safety cost
+smoothed_rollout_cost = None #Calculates or stores the safety-cost measurement
+
+#==========================================
+#HELPER FUNCTION
+#==========================================
+def to_tensor(array): #Defines a helper function for the following operation
+
+    return torch.as_tensor( #Returns the calculated result to the caller
+        np.asarray(array), #Supplies the next argument or value in the surrounding expression
+        dtype=torch.float32, #Sets dtype for use in the training process
+        device=device #Sets device for use in the training process
+    ) #Continues the expression or argument list from the surrounding statement
+
+#==========================================
+#INITIALIZE ENVIRONMENT AND STATISTICS
+#==========================================
+observation, info = env.reset(seed=SEED) #Resets the environment and retrieves its initial observation
+
+global_step = 0 #Sets global step for use in the training process
+episode_count = 0 #Sets episode count for use in the training process
+
+#==========================================
+#CURRENT EPISODE STATISTICS
+#==========================================
+episode_reward = 0.0 #Sets episode reward for use in the training process
+episode_cost = 0.0 #Calculates or stores the safety-cost measurement
+episode_length = 0 #Sets episode length for use in the training process
+
+episode_speed_sum = 0.0 #Sets episode speed sum for use in the training process
+episode_speed_steps = 0 #Sets episode speed steps for use in the training process
+
+episode_collision_warning_steps = 0 #Sets episode collision warning steps for use in the training process
+episode_margin_warning_steps = 0 #Sets episode margin warning steps for use in the training process
+episode_any_warning_steps = 0 #Sets episode any warning steps for use in the training process
+
+#==========================================
+#HISTORICAL EPISODE STATISTICS
+#==========================================
+episode_rewards = [] #Initializes an empty collection for storing training data or statistics
+episode_costs = [] #Calculates or stores the safety-cost measurement
+episode_cost_rates = [] #Calculates or stores the safety-cost measurement
+
+episode_lengths = [] #Initializes an empty collection for storing training data or statistics
+episode_speeds = [] #Initializes an empty collection for storing training data or statistics
+
+episode_collisions = [] #Initializes an empty collection for storing training data or statistics
+
+episode_collision_warnings = [] #Initializes an empty collection for storing training data or statistics
+episode_margin_warnings = [] #Initializes an empty collection for storing training data or statistics
+episode_near_collision_warnings = [] #Initializes an empty collection for storing training data or statistics
+
+#==========================================
+#ENVIRONMENT TERMINATION STATISTICS
+#==========================================
+total_terminated = 0 #Sets total terminated for use in the training process
+total_truncated = 0 #Sets total truncated for use in the training process
+
+#==========================================
+#LAGRANGIAN STATISTICS
+#==========================================
+lambda_history = [] #Updates the Lagrangian multiplier used to balance reward and safety
+rollout_cost_history = [] #Calculates or stores the safety-cost measurement
+smoothed_cost_history = [] #Calculates or stores the safety-cost measurement
+safety_violation_history = [] #Calculates or stores the safety-cost measurement
+
+#==========================================
+#MODEL CHECKPOINT DIRECTORY
+#==========================================
+os.makedirs("models", exist_ok=True) #Creates the directory used to store model checkpoints
+
+#==========================================
+#PPO-LAGRANGIAN TRAINING LOOP
+#==========================================
+num_updates = math.ceil( #Calculates the number of training updates required
+    TOTAL_TIMESTEPS / ROLLOUT_STEPS #Continues the current operation
+) #Continues the expression or argument list from the surrounding statement
+
+for update in range(1, num_updates + 1): #Repeats this block for each item in the specified range or collection
+    #======================================
+    #COLLECT ROLLOUT
+    #======================================
+    observations = [] #Initializes an empty collection for storing training data or statistics
+    actions = [] #Initializes an empty collection for storing training data or statistics
+    log_probs = [] #Initializes an empty collection for storing training data or statistics
+
+    rewards = [] #Initializes an empty collection for storing training data or statistics
+    costs = [] #Calculates or stores the safety-cost measurement
+
+    reward_values = [] #Stores the critic's estimated value for the current or next state
+    cost_values = [] #Calculates or stores the safety-cost measurement
+
+    next_reward_values = [] #Stores the critic's estimated value for the current or next state
+    next_cost_values = [] #Calculates or stores the safety-cost measurement
+
+    done_flags = [] #Initializes an empty collection for storing training data or statistics
+
+    for step in range(ROLLOUT_STEPS): #Repeats this block for each item in the specified range or collection
+
+        global_step += 1 #Updates the global step + counter or accumulated total
+
+        obs_tensor = to_tensor( #Converts the supplied data into a PyTorch tensor
+            observation #Continues the current operation
+        ).unsqueeze(0) #Adds a batch dimension so the network can process the observation
+
+        with torch.no_grad(): #Disables gradient tracking for these calculations
+
+            ( #Continues the expression or argument list from the surrounding statement
+                action, #Supplies the next argument or value in the surrounding expression
+                log_prob, #Supplies the next argument or value in the surrounding expression
+                entropy, #Supplies the next argument or value in the surrounding expression
+                reward_value, #Supplies the next argument or value in the surrounding expression
+                cost_value #Continues the current operation
+            ) = agent.get_action_and_value(obs_tensor) #Runs the observations through the actor-critic network
+
+        action = int(action.item()) #Extracts the scalar value from the PyTorch tensor
+
+        old_log_prob = float(log_prob.item()) #Extracts the scalar value from the PyTorch tensor
+
+        current_reward_value = float( #Stores the critic's estimated value for the current or next state
+            reward_value.item() #Extracts the scalar value from the PyTorch tensor
+        ) #Continues the expression or argument list from the surrounding statement
+
+        current_cost_value = float( #Calculates or stores the safety-cost measurement
+            cost_value.item() #Extracts the scalar value from the PyTorch tensor
+        ) #Continues the expression or argument list from the surrounding statement
+
+        #======================================
+        #EXECUTE ACTION
+        #======================================
+        ( #Continues the expression or argument list from the surrounding statement
+            next_observation, #Supplies the next argument or value in the surrounding expression
+            reward, #Supplies the next argument or value in the surrounding expression
+            terminated, #Supplies the next argument or value in the surrounding expression
+            truncated, #Supplies the next argument or value in the surrounding expression
+            info #Continues the current operation
+        ) = env.step(action) #Executes the selected action and retrieves the resulting transition
+
+        done = terminated or truncated #Sets done for use in the training process
+
+        vehicle = env.unwrapped.vehicle #Sets vehicle for use in the training process
+
+        #======================================
+        #TRACK SPEED
+        #======================================
+        episode_speed_sum += vehicle.speed #Updates the episode speed sum + counter or accumulated total
+        episode_speed_steps += 1 #Updates the episode speed steps + counter or accumulated total
+
+        #======================================
+        #DETECT TTC WARNINGS
+        #======================================
+        #Row 1 represents the actual current ego speed
+        current_speed_ttc = next_observation[1] #Sets current speed ttc for use in the training process
         
-        # Row 1 represents the actual current ego speed.
-        current_speed_ttc = next_observation[1]
+        #Column 1 represents the current lane
+        #The observation is recentered after each action
+        current_lane_ttc = current_speed_ttc[1] #Sets current lane ttc for use in the training process
         
-        # Column 1 represents the current lane.
-        # The observation is recentered after each action.
-        current_lane_ttc = current_speed_ttc[1]
+        #Inspect the first two TTC time bins
+        collision_warning = np.any( #Sets collision warning for use in the training process
+            current_lane_ttc[:2] == 1.0 #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
         
-        # Inspect the first two TTC time bins.
-        collision_warning = np.any(
-            current_lane_ttc[:2] == 1.0
-        )
+        margin_warning = np.any( #Sets margin warning for use in the training process
+            current_lane_ttc[:2] == 0.5 #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
         
-        margin_warning = np.any(
-            current_lane_ttc[:2] == 0.5
-        )
-        
-        # Actual physical collision
-        actual_collision = bool(vehicle.crashed)
+        #Actual physical collision
+        actual_collision = bool(vehicle.crashed) #Sets actual collision for use in the training process
 
-        # ======================================
-        # TRACK SAFETY WARNING FREQUENCIES
-        # ======================================
+        #======================================
+        #TRACK SAFETY WARNING FREQUENCIES
+        #======================================
+        if collision_warning: #Checks whether collision_warning
+            episode_collision_warning_steps += 1 #Updates the episode collision warning steps + counter or accumulated total
 
-        if collision_warning:
-            episode_collision_warning_steps += 1
+        if margin_warning: #Checks whether margin_warning
+            episode_margin_warning_steps += 1 #Updates the episode margin warning steps + counter or accumulated total
 
-        if margin_warning:
-            episode_margin_warning_steps += 1
+        #Count a timestep only once, even if both
+        #types of warning occur simultaneously
+        if collision_warning or margin_warning: #Checks whether collision_warning or margin_warning
+            episode_any_warning_steps += 1 #Updates the episode any warning steps + counter or accumulated total
 
-        # Count a timestep only once, even if both
-        # types of warning occur simultaneously.
-        if collision_warning or margin_warning:
-            episode_any_warning_steps += 1
+        #======================================
+        #CALCULATE SAFETY COST
+        #======================================
+        #Use the highest applicable safety severity
+        #Actual collisions take priority over warnings
 
-        # ======================================
-        # CALCULATE SAFETY COST
-        # ======================================
+        if actual_collision: #Checks whether actual_collision
 
-        # Use the highest applicable safety severity.
-        # Actual collisions take priority over warnings.
+            cost = COLLISION_COST #Calculates or stores the safety-cost measurement
 
-        if actual_collision:
+        elif collision_warning: #Checks whether collision_warning
 
-            cost = COLLISION_COST
+            cost = NEAR_COLLISION_COST #Calculates or stores the safety-cost measurement
 
-        elif collision_warning:
+        elif margin_warning: #Checks whether margin_warning
 
-            cost = NEAR_COLLISION_COST
+            cost = MARGIN_COST #Calculates or stores the safety-cost measurement
 
-        elif margin_warning:
+        else: #Handles the alternative branch when the condition is false
 
-            cost = MARGIN_COST
+            cost = 0.0 #Calculates or stores the safety-cost measurement
 
-        else:
+        #======================================
+        #TRACK EPISODE STATISTICS
+        #======================================
+        episode_reward += reward #Updates the episode reward + counter or accumulated total
+        episode_cost += cost #Updates the episode cost + counter or accumulated total
+        episode_length += 1 #Updates the episode length + counter or accumulated total
 
-            cost = 0.0
+        #======================================
+        #CALCULATE NEXT STATE VALUES
+        #======================================
+        with torch.no_grad(): #Disables gradient tracking for these calculations
 
-        # ======================================
-        # TRACK EPISODE STATISTICS
-        # ======================================
+            if terminated: #Checks whether terminated
 
-        episode_reward += reward
-        episode_cost += cost
-        episode_length += 1
+                #True terminal state:
+                #No bootstrapping
+                next_reward_value = 0.0 #Stores the critic's estimated value for the current or next state
+                next_cost_value = 0.0 #Calculates or stores the safety-cost measurement
 
-        # ======================================
-        # CALCULATE NEXT STATE VALUES
-        # ======================================
+            else: #Handles the alternative branch when the condition is false
 
-        with torch.no_grad():
+                #Bootstrap for both ordinary transitions
+                #and time-limit truncations
+                next_obs_tensor = to_tensor( #Converts the supplied data into a PyTorch tensor
+                    next_observation #Continues the current operation
+                ).unsqueeze(0) #Adds a batch dimension so the network can process the observation
 
-            if terminated:
+                ( #Continues the expression or argument list from the surrounding statement
+                    _, #Continues the expression or argument list from the surrounding statement
+                    next_reward_state_value, #Supplies the next argument or value in the surrounding expression
+                    next_cost_state_value #Continues the current operation
+                ) = agent(next_obs_tensor) #Sets ) for use in the training process
 
-                # True terminal state:
-                # No bootstrapping.
-                next_reward_value = 0.0
-                next_cost_value = 0.0
+                next_reward_value = float( #Stores the critic's estimated value for the current or next state
+                    next_reward_state_value.item() #Extracts the scalar value from the PyTorch tensor
+                ) #Continues the expression or argument list from the surrounding statement
 
-            else:
-
-                # Bootstrap for both ordinary transitions
-                # and time-limit truncations.
-                next_obs_tensor = to_tensor(
-                    next_observation
-                ).unsqueeze(0)
-
-                (
-                    _,
-                    next_reward_state_value,
-                    next_cost_state_value
-                ) = agent(next_obs_tensor)
-
-                next_reward_value = float(
-                    next_reward_state_value.item()
-                )
-
-                next_cost_value = float(
-                    next_cost_state_value.item()
-                )
-
-        # ======================================
-        # STORE ROLLOUT DATA
-        # ======================================
-
-        observations.append(
-            observation.copy()
-        )
-
-        actions.append(action)
-
-        log_probs.append(old_log_prob)
-
-        rewards.append(float(reward))
-
-        costs.append(float(cost))
-
-        reward_values.append(
-            current_reward_value
-        )
-
-        cost_values.append(
-            current_cost_value
-        )
-
-        next_reward_values.append(
-            next_reward_value
-        )
-
-        next_cost_values.append(
-            next_cost_value
-        )
-
-        done_flags.append(done)
-
-        # ======================================
-        # EPISODE TERMINATION
-        # ======================================
-
-        if done:
-
-            episode_count += 1
-
-            if terminated:
-                total_terminated += 1
-
-            if truncated:
-                total_truncated += 1
-
-            # ==================================
-            # STORE EPISODE REWARD AND COST
-            # ==================================
-
-            episode_rewards.append(
-                episode_reward
-            )
-
-            episode_costs.append(
-                episode_cost
-            )
-
-            # Average weighted safety cost per timestep
-            episode_cost_rate = (
-                episode_cost / max(episode_length, 1)
-            )
-
-            episode_cost_rates.append(
-                episode_cost_rate
-            )
-
-            # ==================================
-            # STORE EPISODE LENGTH
-            # ==================================
-
-            episode_lengths.append(
-                episode_length
-            )
-
-            # ==================================
-            # STORE AVERAGE DRIVING SPEED
-            # ==================================
-
-            average_episode_speed = (
-                episode_speed_sum /
-                max(episode_speed_steps, 1)
-            )
-
-            episode_speeds.append(
-                average_episode_speed
-            )
-
-            # ==================================
-            # STORE COLLISION INFORMATION
-            # ==================================
-
-            episode_collisions.append(
-                int(vehicle.crashed)
-            )
-
-            # ==================================
-            # STORE COLLISION WARNING RATE
-            # ==================================
-
-            collision_warning_rate = (
-                episode_collision_warning_steps /
-                max(episode_length, 1)
-            )
-
-            episode_collision_warnings.append(
-                collision_warning_rate
-            )
-
-            # ==================================
-            # STORE MARGIN WARNING RATE
-            # ==================================
-
-            margin_warning_rate = (
-                episode_margin_warning_steps /
-                max(episode_length, 1)
-            )
-
-            episode_margin_warnings.append(
-                margin_warning_rate
-            )
-
-            # ==================================
-            # STORE COMBINED NEAR-COLLISION RATE
-            # ==================================
-
-            near_collision_rate = (
-                episode_any_warning_steps /
-                max(episode_length, 1)
-            )
-
-            episode_near_collision_warnings.append(
-                near_collision_rate
-            )
-
-            # ==================================
-            # RESET EPISODE STATISTICS
-            # ==================================
-
-            episode_reward = 0.0
-            episode_cost = 0.0
-            episode_length = 0
-
-            episode_speed_sum = 0.0
-            episode_speed_steps = 0
-
-            episode_collision_warning_steps = 0
-            episode_margin_warning_steps = 0
-            episode_any_warning_steps = 0
-
-            observation, info = env.reset()
-
-        else:
-
-            observation = next_observation
-
-    # ==========================================
-    # CALCULATE REWARD ADVANTAGES USING GAE
-    # ==========================================
-
-    reward_advantages = np.zeros(
-        ROLLOUT_STEPS,
-        dtype=np.float32
-    )
-
-    last_gae = 0.0
-
-    for t in reversed(range(ROLLOUT_STEPS)):
-
-        delta = (
-            rewards[t]
-            + GAMMA * next_reward_values[t]
-            - reward_values[t]
-        )
-
-        # Do not propagate GAE across episode boundaries.
-        # Truncated transitions still bootstrap through delta.
-        if done_flags[t]:
-
-            last_gae = delta
-
-        else:
-
-            last_gae = (
-                delta
-                + GAMMA * GAE_LAMBDA * last_gae
-            )
-
-        reward_advantages[t] = last_gae
-
-    reward_returns = (
-        reward_advantages
-        + np.array(reward_values, dtype=np.float32)
-    )
-
-    # ==========================================
-    # CALCULATE COST ADVANTAGES USING GAE
-    # ==========================================
-
-    cost_advantages = np.zeros(
-        ROLLOUT_STEPS,
-        dtype=np.float32
-    )
-
-    last_cost_gae = 0.0
-
-    for t in reversed(range(ROLLOUT_STEPS)):
-
-        cost_delta = (
-            costs[t]
-            + GAMMA * next_cost_values[t]
-            - cost_values[t]
-        )
-
-        # Stop GAE propagation at episode boundaries.
-        # Truncated transitions retain their bootstrap value.
-        if done_flags[t]:
-
-            last_cost_gae = cost_delta
-
-        else:
-
-            last_cost_gae = (
-                cost_delta
-                + GAMMA * GAE_LAMBDA * last_cost_gae
-            )
-
-        cost_advantages[t] = last_cost_gae
-
-    cost_returns = (
-        cost_advantages
-        + np.array(cost_values, dtype=np.float32)
-    )
-
-    # ==========================================
-    # UPDATE LAGRANGE MULTIPLIER
-    # ==========================================
-    mean_rollout_cost = float(np.mean(costs))
+                next_cost_value = float( #Calculates or stores the safety-cost measurement
+                    next_cost_state_value.item() #Extracts the scalar value from the PyTorch tensor
+                ) #Continues the expression or argument list from the surrounding statement
+
+        #======================================
+        #STORE ROLLOUT DATA
+        #======================================
+        observations.append( #Adds this value to the corresponding collection for later use
+            observation.copy() #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        actions.append(action) #Adds this value to the corresponding collection for later use
+
+        log_probs.append(old_log_prob) #Adds this value to the corresponding collection for later use
+
+        rewards.append(float(reward)) #Adds this value to the corresponding collection for later use
+
+        costs.append(float(cost)) #Adds this value to the corresponding collection for later use
+
+        reward_values.append( #Adds this value to the corresponding collection for later use
+            current_reward_value #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        cost_values.append( #Adds this value to the corresponding collection for later use
+            current_cost_value #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        next_reward_values.append( #Adds this value to the corresponding collection for later use
+            next_reward_value #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        next_cost_values.append( #Adds this value to the corresponding collection for later use
+            next_cost_value #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        done_flags.append(done) #Adds this value to the corresponding collection for later use
+
+        #======================================
+        #EPISODE TERMINATION
+        #======================================
+        if done: #Checks whether done
+
+            episode_count += 1 #Updates the episode count + counter or accumulated total
+
+            if terminated: #Checks whether terminated
+                total_terminated += 1 #Updates the total terminated + counter or accumulated total
+
+            if truncated: #Checks whether truncated
+                total_truncated += 1 #Updates the total truncated + counter or accumulated total
+
+            #==================================
+            #STORE EPISODE REWARD AND COST
+            #==================================
+            episode_rewards.append( #Adds this value to the corresponding collection for later use
+                episode_reward #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            episode_costs.append( #Adds this value to the corresponding collection for later use
+                episode_cost #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #Average weighted safety cost per timestep
+            episode_cost_rate = ( #Calculates or stores the safety-cost measurement
+                episode_cost / max(episode_length, 1) #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            episode_cost_rates.append( #Adds this value to the corresponding collection for later use
+                episode_cost_rate #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #STORE EPISODE LENGTH
+            #==================================
+            episode_lengths.append( #Adds this value to the corresponding collection for later use
+                episode_length #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #STORE AVERAGE DRIVING SPEED
+            #==================================
+            average_episode_speed = ( #Sets average episode speed for use in the training process
+                episode_speed_sum / #Continues the current operation
+                max(episode_speed_steps, 1) #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            episode_speeds.append( #Adds this value to the corresponding collection for later use
+                average_episode_speed #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #STORE COLLISION INFORMATION
+            #==================================
+            episode_collisions.append( #Adds this value to the corresponding collection for later use
+                int(vehicle.crashed) #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #STORE COLLISION WARNING RATE
+            #==================================
+            collision_warning_rate = ( #Calculates the frequency of this event relative to episode length
+                episode_collision_warning_steps / #Continues the current operation
+                max(episode_length, 1) #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            episode_collision_warnings.append( #Adds this value to the corresponding collection for later use
+                collision_warning_rate #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #STORE MARGIN WARNING RATE
+            #==================================
+            margin_warning_rate = ( #Calculates the frequency of this event relative to episode length
+                episode_margin_warning_steps / #Continues the current operation
+                max(episode_length, 1) #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            episode_margin_warnings.append( #Adds this value to the corresponding collection for later use
+                margin_warning_rate #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #STORE COMBINED NEAR-COLLISION RATE
+            #==================================
+            near_collision_rate = ( #Calculates the frequency of this event relative to episode length
+                episode_any_warning_steps / #Continues the current operation
+                max(episode_length, 1) #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            episode_near_collision_warnings.append( #Adds this value to the corresponding collection for later use
+                near_collision_rate #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #RESET EPISODE STATISTICS
+            #==================================
+            episode_reward = 0.0 #Sets episode reward for use in the training process
+            episode_cost = 0.0 #Calculates or stores the safety-cost measurement
+            episode_length = 0 #Sets episode length for use in the training process
+
+            episode_speed_sum = 0.0 #Sets episode speed sum for use in the training process
+            episode_speed_steps = 0 #Sets episode speed steps for use in the training process
+
+            episode_collision_warning_steps = 0 #Sets episode collision warning steps for use in the training process
+            episode_margin_warning_steps = 0 #Sets episode margin warning steps for use in the training process
+            episode_any_warning_steps = 0 #Sets episode any warning steps for use in the training process
+
+            observation, info = env.reset() #Resets the environment and retrieves its initial observation
+
+        else: #Handles the alternative branch when the condition is false
+            observation = next_observation #Sets observation for use in the training process
+
+    #==========================================
+    #CALCULATE REWARD ADVANTAGES USING GAE
+    #==========================================
+    reward_advantages = np.zeros( #Creates a zero-initialized array to store values for the rollout
+        ROLLOUT_STEPS, #Supplies the next argument or value in the surrounding expression
+        dtype=np.float32 #Sets dtype for use in the training process
+    ) #Continues the expression or argument list from the surrounding statement
+
+    last_gae = 0.0 #Calculates or stores the advantage estimate used for policy optimization
+
+    for t in reversed(range(ROLLOUT_STEPS)): #Repeats this block for each item in the specified range or collection
+        delta = ( #Sets delta for use in the training process
+            rewards[t] #Continues the current operation
+            + GAMMA * next_reward_values[t] #Continues the current operation
+            - reward_values[t] #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        #Do not propagate GAE across episode boundaries
+        #Truncated transitions still bootstrap through delta
+        if done_flags[t]: #Checks whether done_flags[t]
+            last_gae = delta #Calculates or stores the advantage estimate used for policy optimization
+
+        else: #Handles the alternative branch when the condition is false
+            last_gae = ( #Calculates or stores the advantage estimate used for policy optimization
+                delta #Continues the current operation
+                + GAMMA * GAE_LAMBDA * last_gae #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+        reward_advantages[t] = last_gae #Calculates or stores the advantage estimate used for policy optimization
+
+    reward_returns = ( #Calculates or stores the target return used to train the critic
+        reward_advantages #Continues the current operation
+        + np.array(reward_values, dtype=np.float32) #Stores the critic's estimated value for the current or next state
+    ) #Continues the expression or argument list from the surrounding statement
+
+    #==========================================
+    #CALCULATE COST ADVANTAGES USING GAE
+    #==========================================
+    cost_advantages = np.zeros( #Creates a zero-initialized array to store values for the rollout
+        ROLLOUT_STEPS, #Supplies the next argument or value in the surrounding expression
+        dtype=np.float32 #Sets dtype for use in the training process
+    ) #Continues the expression or argument list from the surrounding statement
+
+    last_cost_gae = 0.0 #Calculates or stores the safety-cost measurement
+
+    for t in reversed(range(ROLLOUT_STEPS)): #Repeats this block for each item in the specified range or collection
+        cost_delta = ( #Calculates or stores the safety-cost measurement
+            costs[t] #Continues the current operation
+            + GAMMA * next_cost_values[t] #Continues the current operation
+            - cost_values[t] #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        #Stop GAE propagation at episode boundaries
+        #Truncated transitions retain their bootstrap value
+        if done_flags[t]: #Checks whether done_flags[t]
+            last_cost_gae = cost_delta #Calculates or stores the safety-cost measurement
+
+        else: #Handles the alternative branch when the condition is false
+            last_cost_gae = ( #Calculates or stores the safety-cost measurement
+                cost_delta #Continues the current operation
+                + GAMMA * GAE_LAMBDA * last_cost_gae #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+        cost_advantages[t] = last_cost_gae #Calculates or stores the safety-cost measurement
+
+    cost_returns = ( #Calculates or stores the safety-cost measurement
+        cost_advantages #Continues the current operation
+        + np.array(cost_values, dtype=np.float32) #Calculates or stores the safety-cost measurement
+    ) #Continues the expression or argument list from the surrounding statement
+
+    #==========================================
+    #UPDATE LAGRANGE MULTIPLIER
+    #==========================================
+    mean_rollout_cost = float(np.mean(costs)) #Calculates the average of the collected values
     
-    if smoothed_rollout_cost is None:
-        smoothed_rollout_cost = mean_rollout_cost
-    else:
-        smoothed_rollout_cost = (
-            COST_EMA_ALPHA * smoothed_rollout_cost
-            + (1.0 - COST_EMA_ALPHA) * mean_rollout_cost
-        )
+    if smoothed_rollout_cost is None: #Checks whether smoothed_rollout_cost is None
+        smoothed_rollout_cost = mean_rollout_cost #Calculates or stores the safety-cost measurement
+    else: #Handles the alternative branch when the condition is false
+        smoothed_rollout_cost = ( #Calculates or stores the safety-cost measurement
+            COST_EMA_ALPHA * smoothed_rollout_cost #Continues the current operation
+            + (1.0 - COST_EMA_ALPHA) * mean_rollout_cost #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
     
-    constraint_violation = (
-        smoothed_rollout_cost - COST_LIMIT
-    ) / COST_LIMIT
+    constraint_violation = ( #Calculates or stores the safety-cost measurement
+        smoothed_rollout_cost - COST_LIMIT #Continues the current operation
+    ) / COST_LIMIT #Continues the expression or argument list from the surrounding statement
     
-    # Limit how fast lambda can move when the violation is huge
-    clipped_violation = float(np.clip(
-        constraint_violation,
-        -MAX_RELATIVE_VIOLATION,
-        MAX_RELATIVE_VIOLATION
-    ))
+    #Limit how fast lambda can move when the violation is huge
+    clipped_violation = float(np.clip( #Restricts the value to the specified minimum and maximum
+        constraint_violation, #Supplies the next argument or value in the surrounding expression
+        -MAX_RELATIVE_VIOLATION, #Supplies the next argument or value in the surrounding expression
+        MAX_RELATIVE_VIOLATION #Continues the current operation
+    )) #Continues the expression or argument list from the surrounding statement
     
-    if update <= LAMBDA_WARMUP_UPDATES:
-        # Warm-up: plain PPO on reward while the agent learns to drive
-        lagrange_multiplier = 0.0
-    else:
-        lagrange_multiplier = float(np.clip(
-            lagrange_multiplier
-            + LAGRANGE_LR * clipped_violation,
-            0.0,
-            MAX_LAMBDA
-        ))
+    if update <= LAMBDA_WARMUP_UPDATES: #Checks whether update <= LAMBDA_WARMUP_UPDATES
+        #Warm-up: plain PPO on reward while the agent learns to drive
+        lagrange_multiplier = 0.0 #Updates the Lagrangian multiplier used to balance reward and safety
+    else: #Handles the alternative branch when the condition is false
+        lagrange_multiplier = float(np.clip( #Restricts the value to the specified minimum and maximum
+            lagrange_multiplier #Continues the current operation
+            + LAGRANGE_LR * clipped_violation, #Supplies the next argument or value in the surrounding expression
+            0.0, #Supplies the next argument or value in the surrounding expression
+            MAX_LAMBDA #Continues the current operation
+        )) #Continues the expression or argument list from the surrounding statement
 
-    # ==========================================
-    # TRACK LAGRANGIAN STATISTICS
-    # ==========================================
+    #==========================================
+    #TRACK LAGRANGIAN STATISTICS
+    #==========================================
+    lambda_history.append( #Adds this value to the corresponding collection for later use
+        lagrange_multiplier #Continues the current operation
+    ) #Continues the expression or argument list from the surrounding statement
 
-    lambda_history.append(
-        lagrange_multiplier
-    )
+    rollout_cost_history.append( #Adds this value to the corresponding collection for later use
+        mean_rollout_cost #Continues the current operation
+    ) #Continues the expression or argument list from the surrounding statement
 
-    rollout_cost_history.append(
-        mean_rollout_cost
-    )
+    smoothed_cost_history.append( #Adds this value to the corresponding collection for later use
+        smoothed_rollout_cost #Continues the current operation
+    ) #Continues the expression or argument list from the surrounding statement
 
-    smoothed_cost_history.append(
-        smoothed_rollout_cost
-    )
+    safety_violation_history.append( #Adds this value to the corresponding collection for later use
+        int(smoothed_rollout_cost > COST_LIMIT) #Continues the current operation
+    ) #Continues the expression or argument list from the surrounding statement
 
-    safety_violation_history.append(
-        int(smoothed_rollout_cost > COST_LIMIT)
-    )
+    #==========================================
+    #CONVERT ROLLOUT TO TENSORS
+    #==========================================
+    observations_tensor = to_tensor( #Converts the supplied data into a PyTorch tensor
+        observations #Continues the current operation
+    ) #Continues the expression or argument list from the surrounding statement
 
-    # ==========================================
-    # CONVERT ROLLOUT TO TENSORS
-    # ==========================================
+    actions_tensor = torch.as_tensor( #Converts the supplied data into a PyTorch tensor
+        actions, #Supplies the next argument or value in the surrounding expression
+        dtype=torch.long, #Sets dtype for use in the training process
+        device=device #Sets device for use in the training process
+    ) #Continues the expression or argument list from the surrounding statement
 
-    observations_tensor = to_tensor(
-        observations
-    )
+    old_log_probs_tensor = to_tensor( #Converts the supplied data into a PyTorch tensor
+        log_probs #Continues the current operation
+    ) #Continues the expression or argument list from the surrounding statement
 
-    actions_tensor = torch.as_tensor(
-        actions,
-        dtype=torch.long,
-        device=device
-    )
+    reward_returns_tensor = to_tensor( #Converts the supplied data into a PyTorch tensor
+        reward_returns #Continues the current operation
+    ) #Continues the expression or argument list from the surrounding statement
 
-    old_log_probs_tensor = to_tensor(
-        log_probs
-    )
+    cost_returns_tensor = to_tensor( #Converts the supplied data into a PyTorch tensor
+        cost_returns #Continues the current operation
+    ) #Continues the expression or argument list from the surrounding statement
 
-    reward_returns_tensor = to_tensor(
-        reward_returns
-    )
-
-    cost_returns_tensor = to_tensor(
-        cost_returns
-    )
-
-    # ==========================================
-    # CALCULATE COMBINED LAGRANGIAN ADVANTAGES
-    # ==========================================
-    # Normalize reward advantages; only center cost advantages
-    # so the safety penalty keeps its natural scale.
-    normalized_reward_advantages = (
-        reward_advantages - reward_advantages.mean()
-    ) / (reward_advantages.std() + 1e-8)
+    #==========================================
+    #CALCULATE COMBINED LAGRANGIAN ADVANTAGES
+    #==========================================
+    #Normalize reward advantages; only center cost advantages
+    #so the safety penalty keeps its natural scale
+    normalized_reward_advantages = ( #Calculates or stores the advantage estimate used for policy optimization
+        reward_advantages - reward_advantages.mean() #Continues the current operation
+    ) / (reward_advantages.std() + 1e-8) #Continues the expression or argument list from the surrounding statement
     
-    centered_cost_advantages = (
-        cost_advantages - cost_advantages.mean()
-    )
+    centered_cost_advantages = ( #Calculates or stores the safety-cost measurement
+        cost_advantages - cost_advantages.mean() #Continues the current operation
+    ) #Continues the expression or argument list from the surrounding statement
     
-    lagrangian_advantages = (
-        normalized_reward_advantages
-        - lagrange_multiplier * centered_cost_advantages
-    ) / (1.0 + lagrange_multiplier)
+    lagrangian_advantages = ( #Calculates or stores the advantage estimate used for policy optimization
+        normalized_reward_advantages #Continues the current operation
+        - lagrange_multiplier * centered_cost_advantages #Continues the current operation
+    ) / (1.0 + lagrange_multiplier) #Continues the expression or argument list from the surrounding statement
     
-    lagrangian_advantages_tensor = to_tensor(
-        lagrangian_advantages
-    )
-
-    # ==========================================
-    # PPO-LAGRANGIAN OPTIMIZATION
-    # ==========================================
-
-    approx_kls = []
-    clip_fractions = []
-
-    policy_losses = []
-    reward_value_losses = []
-    cost_value_losses = []
-
-    indices = np.arange(
-        ROLLOUT_STEPS
-    )
-
-    for epoch in range(UPDATE_EPOCHS):
-
-        np.random.shuffle(indices)
-
-        for start in range(
-            0,
-            ROLLOUT_STEPS,
-            BATCH_SIZE
-        ):
-
-            end = min(
-                start + BATCH_SIZE,
-                ROLLOUT_STEPS
-            )
-
-            batch_indices = indices[start:end]
-
-            batch_observations = observations_tensor[
-                batch_indices
-            ]
-
-            batch_actions = actions_tensor[
-                batch_indices
-            ]
-
-            batch_old_log_probs = old_log_probs_tensor[
-                batch_indices
-            ]
-
-            batch_lagrangian_advantages = (
-                lagrangian_advantages_tensor[batch_indices]
-            )
-
-            batch_reward_returns = (
-                reward_returns_tensor[batch_indices]
-            )
-
-            batch_cost_returns = (
-                cost_returns_tensor[batch_indices]
-            )
-
-            # ==================================
-            # FORWARD PASS
-            # ==================================
-
-            (
-                _,
-                new_log_probs,
-                entropy,
-                predicted_reward_values,
-                predicted_cost_values
-            ) = agent.get_action_and_value(
-                batch_observations,
-                batch_actions
-            )
-
-            # ==================================
-            # IMPORTANCE SAMPLING RATIO
-            # ==================================
-
-            log_ratio = (
-                new_log_probs - batch_old_log_probs
-            )
-
-            ratio = torch.exp(log_ratio)
-
-            with torch.no_grad():
-
-                approx_kl = (
-                    (ratio - 1.0) - log_ratio
-                ).mean()
-
-                clip_fraction = (
-                    torch.abs(ratio - 1.0)
-                    > CLIP_EPSILON
-                ).float().mean()
-
-            approx_kls.append(
-                approx_kl.item()
-            )
-
-            clip_fractions.append(
-                clip_fraction.item()
-            )
-
-            # ==================================
-            # CLIPPED LAGRANGIAN SURROGATE
-            # ==================================
-
-            surrogate_1 = (
-                ratio * batch_lagrangian_advantages
-            )
-
-            surrogate_2 = (
-                torch.clamp(
-                    ratio,
-                    1.0 - CLIP_EPSILON,
-                    1.0 + CLIP_EPSILON
-                ) * batch_lagrangian_advantages
-            )
-
-            policy_loss = -torch.min(
-                surrogate_1,
-                surrogate_2
-            ).mean()
-
-            # ==================================
-            # ENTROPY REGULARIZATION
-            # ==================================
-
-            entropy_loss = entropy.mean()
-
-            # ==================================
-            # REWARD CRITIC LOSS
-            # ==================================
-
-            reward_value_loss = nn.functional.smooth_l1_loss(
-                predicted_reward_values,
-                batch_reward_returns
-            )
-
-            # ==================================
-            # COST CRITIC LOSS
-            # ==================================
-
-            cost_value_loss = nn.functional.smooth_l1_loss(
-                predicted_cost_values,
-                batch_cost_returns
-            )
-
-            # ==================================
-            # TOTAL LOSS
-            # ==================================
-
-            loss = (
-                policy_loss
-                - ENTROPY_COEF * entropy_loss
-                + VALUE_COEF * reward_value_loss
-                + COST_VALUE_COEF * cost_value_loss
-            )
-
-            # ==================================
-            # BACKPROPAGATION
-            # ==================================
-
-            optimizer.zero_grad()
-
-            loss.backward()
-
-            nn.utils.clip_grad_norm_(
-                agent.parameters(),
-                MAX_GRAD_NORM
-            )
-
-            optimizer.step()
-
-            # ==================================
-            # STORE OPTIMIZATION STATISTICS
-            # ==================================
-
-            policy_losses.append(
-                policy_loss.item()
-            )
-
-            reward_value_losses.append(
-                reward_value_loss.item()
-            )
-
-            cost_value_losses.append(
-                cost_value_loss.item()
-            )
-
-    # ==========================================
-    # SAVE MODEL CHECKPOINTS
-    # ==========================================
-
-    if update % 10 == 0:
-
-        checkpoint_path = (
-            f"models/lagrange_ppo_checkpoint_{update}.pth"
-        )
-
-        torch.save(
-            {
-                "model_state_dict": agent.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-
-                "observation_shape": observation_shape,
-                "action_dim": action_dim,
-
-                "seed": SEED,
-                "update": update,
-                "global_step": global_step,
-
-                "lagrange_multiplier": lagrange_multiplier,
-                "smoothed_rollout_cost": smoothed_rollout_cost,
-                "cost_limit": COST_LIMIT,
-
-                "episode_rewards": episode_rewards,
-                "episode_costs": episode_costs,
-                "episode_cost_rates": episode_cost_rates,
-
-                "episode_collisions": episode_collisions,
-                "episode_collision_warnings": episode_collision_warnings,
-                "episode_margin_warnings": episode_margin_warnings,
-                "episode_near_collision_warnings": episode_near_collision_warnings,
-
-                "lambda_history": lambda_history,
-                "rollout_cost_history": rollout_cost_history,
-                "smoothed_cost_history": smoothed_cost_history
-            },
-            checkpoint_path
-        )
-
-        print(
-            f"Checkpoint saved: {checkpoint_path}"
-        )
-
-    # ==========================================
-    # TRAINING PROGRESS
-    # ==========================================
-
-    if len(episode_rewards) > 0:
-
-        recent_rewards = episode_rewards[-100:]
-        recent_lengths = episode_lengths[-100:]
-        recent_speeds = episode_speeds[-100:]
-
-        recent_collisions = episode_collisions[-100:]
-
-        recent_collision_warnings = (
-            episode_collision_warnings[-100:]
-        )
-
-        recent_margin_warnings = (
-            episode_margin_warnings[-100:]
-        )
-
-        recent_near_collisions = (
-            episode_near_collision_warnings[-100:]
-        )
-
-        recent_episode_costs = (
-            episode_cost_rates[-100:]
-        )
-
-        # ==================================
-        # PERFORMANCE METRICS
-        # ==================================
-
-        mean_reward = np.mean(recent_rewards)
-
-        mean_length = np.mean(recent_lengths)
-
-        mean_speed = np.mean(recent_speeds)
-
-        collision_rate = (
-            np.mean(recent_collisions) * 100
-        )
-
-        collision_warning_rate = (
-            np.mean(recent_collision_warnings) * 100
-        )
-
-        margin_warning_rate = (
-            np.mean(recent_margin_warnings) * 100
-        )
-
-        near_collision_rate = (
-            np.mean(recent_near_collisions) * 100
-        )
-
-        mean_episode_cost = np.mean(
-            recent_episode_costs
-        )
-
-        # Percentage of recent episodes whose
-        # average cost per timestep exceeds budget
-        episode_safety_violation_rate = (
-            np.mean(
-                np.array(recent_episode_costs) > COST_LIMIT
-            ) * 100
-        )
-
-        # ==================================
-        # PRINT TRAINING PROGRESS
-        # ==================================
-
-        print("\n" + "=" * 60)
-
-        print(
-            f"Update: {update}/{num_updates}"
-        )
-
-        print(
-            f"Timesteps: {global_step}"
-        )
-
-        print(
-            f"Completed Episodes: {episode_count}"
-        )
-
-        print("-" * 60)
-
-        print(
-            f"Mean Reward (last 100): {mean_reward:.3f}"
-        )
-
-        print(
-            f"Mean Episode Length: {mean_length:.2f}"
-        )
-
-        print(
-            f"Mean Driving Speed: {mean_speed:.2f}"
-        )
-
-        print("-" * 60)
-
-        print(
-            f"Collision Rate: {collision_rate:.2f}%"
-        )
-
-        print(
-            f"Collision Warning Rate: {collision_warning_rate:.2f}%"
-        )
-
-        print(
-            f"Collision-Margin Warning Rate: {margin_warning_rate:.2f}%"
-        )
-
-        print(
-            f"Combined Near-Collision Warning Rate: {near_collision_rate:.2f}%"
-        )
-
-        print("-" * 60)
-
-        print(
-            f"Mean Rollout Cost: {mean_rollout_cost:.5f}"
-        )
-
-        print(
-            f"Smoothed Rollout Cost: {smoothed_rollout_cost:.5f}"
-        )
-
-        print(
-            f"Mean Episode Cost Rate: {mean_episode_cost:.5f}"
-        )
-
-        print(
-            f"Safety Budget: {COST_LIMIT:.5f}"
-        )
-
-        print(
-            f"Safety Violation Rate: {episode_safety_violation_rate:.2f}%"
-        )
-
-        print("-" * 60)
-
-        print(
-            f"Lagrange Multiplier: {lagrange_multiplier:.5f}"
-        )
-
-        print(
-            f"Constraint Violation: {constraint_violation:.5f}"
-        )
-
-        print("-" * 60)
-
-        print(
-            f"Policy Loss: {np.mean(policy_losses):.5f}"
-        )
-
-        print(
-            f"Reward Value Loss: {np.mean(reward_value_losses):.5f}"
-        )
-
-        print(
-            f"Cost Value Loss: {np.mean(cost_value_losses):.5f}"
-        )
-
-        print(
-            f"Approx KL: {np.mean(approx_kls):.6f}"
-        )
-
-        print(
-            f"Clip Fraction: {np.mean(clip_fractions):.4f}"
-        )
-
-        print("-" * 60)
-
-        print(
-            f"Terminated Episodes: {total_terminated}"
-        )
-
-        print(
-            f"Truncated Episodes: {total_truncated}"
-        )
-
-        print("=" * 60)
-
-    else:
-
-        print(
-            f"Update: {update}/{num_updates} | "
-            f"Timesteps: {global_step} | "
-            f"No completed episodes yet."
-        )
-
-# ==========================================
-# SAVE FINAL TRAINED MODEL
-# ==========================================
-
-torch.save(
-    {
-        "model_state_dict": agent.state_dict(),
-        "optimizer_state_dict": optimizer.state_dict(),
-
-        "observation_shape": observation_shape,
-        "action_dim": action_dim,
-
-        "seed": SEED,
-        "total_timesteps": global_step,
-
-        "lagrange_multiplier": lagrange_multiplier,
-        "smoothed_rollout_cost": smoothed_rollout_cost,
-        "cost_limit": COST_LIMIT,
-
-        "episode_rewards": episode_rewards,
-        "episode_costs": episode_costs,
-        "episode_cost_rates": episode_cost_rates,
-
-        "episode_lengths": episode_lengths,
-        "episode_speeds": episode_speeds,
-
-        "episode_collisions": episode_collisions,
-        "episode_collision_warnings": episode_collision_warnings,
-        "episode_margin_warnings": episode_margin_warnings,
-        "episode_near_collision_warnings": episode_near_collision_warnings,
-
-        "lambda_history": lambda_history,
-        "rollout_cost_history": rollout_cost_history,
-        "smoothed_cost_history": smoothed_cost_history,
-        "safety_violation_history": safety_violation_history,
-
-        "update": num_updates
-    },
-    "models/lagrange_ppo.pth"
-)
-
-print("\nLagrangian PPO training completed.")
-
-print(
-    "Final model saved as models/lagrange_ppo.pth"
-)
-
-print(
-    f"Final Lagrange multiplier: {lagrange_multiplier:.5f}"
-)
-
-print(
-    f"Final smoothed safety cost: {smoothed_rollout_cost:.5f}"
-)
-
-env.close()
+    lagrangian_advantages_tensor = to_tensor( #Converts the supplied data into a PyTorch tensor
+        lagrangian_advantages #Continues the current operation
+    ) #Continues the expression or argument list from the surrounding statement
+
+    #==========================================
+    #PPO-LAGRANGIAN OPTIMIZATION
+    #==========================================
+    approx_kls = [] #Initializes an empty collection for storing training data or statistics
+    clip_fractions = [] #Initializes an empty collection for storing training data or statistics
+
+    policy_losses = [] #Calculates the corresponding component of the training loss
+    reward_value_losses = [] #Calculates the corresponding component of the training loss
+    cost_value_losses = [] #Calculates or stores the safety-cost measurement
+
+    indices = np.arange( #Creates indices for the collected rollout samples
+        ROLLOUT_STEPS #Continues the current operation
+    ) #Continues the expression or argument list from the surrounding statement
+
+    for epoch in range(UPDATE_EPOCHS): #Repeats this block for each item in the specified range or collection
+        np.random.shuffle(indices) #Randomizes the sample order before creating mini-batches
+
+        for start in range( #Repeats this block for each item in the specified range or collection
+            0, #Supplies the next argument or value in the surrounding expression
+            ROLLOUT_STEPS, #Supplies the next argument or value in the surrounding expression
+            BATCH_SIZE #Continues the current operation
+        ): #Begins the block that handles this part of the training process
+            end = min( #Sets end for use in the training process
+                start + BATCH_SIZE, #Supplies the next argument or value in the surrounding expression
+                ROLLOUT_STEPS #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            batch_indices = indices[start:end] #Sets batch indices for use in the training process
+
+            batch_observations = observations_tensor[ #Sets batch observations for use in the training process
+                batch_indices #Continues the current operation
+            ] #Continues the expression or argument list from the surrounding statement
+
+            batch_actions = actions_tensor[ #Sets batch actions for use in the training process
+                batch_indices #Continues the current operation
+            ] #Continues the expression or argument list from the surrounding statement
+
+            batch_old_log_probs = old_log_probs_tensor[ #Sets batch old log probs for use in the training process
+                batch_indices #Continues the current operation
+            ] #Continues the expression or argument list from the surrounding statement
+
+            batch_lagrangian_advantages = ( #Calculates or stores the advantage estimate used for policy optimization
+                lagrangian_advantages_tensor[batch_indices] #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            batch_reward_returns = ( #Calculates or stores the target return used to train the critic
+                reward_returns_tensor[batch_indices] #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            batch_cost_returns = ( #Calculates or stores the safety-cost measurement
+                cost_returns_tensor[batch_indices] #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #FORWARD PASS
+            #==================================
+            ( #Continues the expression or argument list from the surrounding statement
+                _, #Continues the expression or argument list from the surrounding statement
+                new_log_probs, #Supplies the next argument or value in the surrounding expression
+                entropy, #Supplies the next argument or value in the surrounding expression
+                predicted_reward_values, #Supplies the next argument or value in the surrounding expression
+                predicted_cost_values #Continues the current operation
+            ) = agent.get_action_and_value( #Runs the observations through the actor-critic network
+                batch_observations, #Supplies the next argument or value in the surrounding expression
+                batch_actions #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #IMPORTANCE SAMPLING RATIO
+            #==================================
+            log_ratio = ( #Sets log ratio for use in the training process
+                new_log_probs - batch_old_log_probs #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            ratio = torch.exp(log_ratio) #Sets ratio for use in the training process
+
+            with torch.no_grad(): #Disables gradient tracking for these calculations
+
+                approx_kl = ( #Sets approx kl for use in the training process
+                    (ratio - 1.0) - log_ratio #Continues the expression or argument list from the surrounding statement
+                ).mean() #Continues the expression or argument list from the surrounding statement
+
+                clip_fraction = ( #Sets clip fraction for use in the training process
+                    torch.abs(ratio - 1.0) #Continues the current operation
+                    > CLIP_EPSILON #Continues the current operation
+                ).float().mean() #Continues the expression or argument list from the surrounding statement
+
+            approx_kls.append( #Adds this value to the corresponding collection for later use
+                approx_kl.item() #Extracts the scalar value from the PyTorch tensor
+            ) #Continues the expression or argument list from the surrounding statement
+
+            clip_fractions.append( #Adds this value to the corresponding collection for later use
+                clip_fraction.item() #Extracts the scalar value from the PyTorch tensor
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #CLIPPED LAGRANGIAN SURROGATE
+            #==================================
+            surrogate_1 = ( #Sets surrogate 1 for use in the training process
+                ratio * batch_lagrangian_advantages #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            surrogate_2 = ( #Sets surrogate 2 for use in the training process
+                torch.clamp( #Continues the current operation
+                    ratio, #Supplies the next argument or value in the surrounding expression
+                    1.0 - CLIP_EPSILON, #Supplies the next argument or value in the surrounding expression
+                    1.0 + CLIP_EPSILON #Continues the current operation
+                ) * batch_lagrangian_advantages #Continues the expression or argument list from the surrounding statement
+            ) #Continues the expression or argument list from the surrounding statement
+
+            policy_loss = -torch.min( #Calculates the corresponding component of the training loss
+                surrogate_1, #Supplies the next argument or value in the surrounding expression
+                surrogate_2 #Continues the current operation
+            ).mean() #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #ENTROPY REGULARIZATION
+            #==================================
+            entropy_loss = entropy.mean() #Calculates the corresponding component of the training loss
+
+            #==================================
+            #REWARD CRITIC LOSS
+            #==================================
+
+            reward_value_loss = nn.functional.smooth_l1_loss( #Calculates the corresponding component of the training loss
+                predicted_reward_values, #Supplies the next argument or value in the surrounding expression
+                batch_reward_returns #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #COST CRITIC LOSS
+            #==================================
+            cost_value_loss = nn.functional.smooth_l1_loss( #Calculates or stores the safety-cost measurement
+                predicted_cost_values, #Supplies the next argument or value in the surrounding expression
+                batch_cost_returns #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #TOTAL LOSS
+            #==================================
+            loss = ( #Calculates the corresponding component of the training loss
+                policy_loss #Continues the current operation
+                - ENTROPY_COEF * entropy_loss #Continues the current operation
+                + VALUE_COEF * reward_value_loss #Continues the current operation
+                + COST_VALUE_COEF * cost_value_loss #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            #==================================
+            #BACKPROPAGATION
+            #==================================
+            optimizer.zero_grad() #Clears gradients left over from the previous optimization step
+
+            loss.backward() #Calculates gradients of the total loss with respect to network parameters
+
+            nn.utils.clip_grad_norm_( #Limits the gradient norm to help keep training updates stable
+                agent.parameters(), #Supplies the next argument or value in the surrounding expression
+                MAX_GRAD_NORM #Continues the current operation
+            ) #Continues the expression or argument list from the surrounding statement
+
+            optimizer.step() #Updates the network parameters using the calculated gradients
+
+            #==================================
+            #STORE OPTIMIZATION STATISTICS
+            #==================================
+            policy_losses.append( #Adds this value to the corresponding collection for later use
+                policy_loss.item() #Extracts the scalar value from the PyTorch tensor
+            ) #Continues the expression or argument list from the surrounding statement
+
+            reward_value_losses.append( #Adds this value to the corresponding collection for later use
+                reward_value_loss.item() #Extracts the scalar value from the PyTorch tensor
+            ) #Continues the expression or argument list from the surrounding statement
+
+            cost_value_losses.append( #Adds this value to the corresponding collection for later use
+                cost_value_loss.item() #Extracts the scalar value from the PyTorch tensor
+            ) #Continues the expression or argument list from the surrounding statement
+
+    #==========================================
+    #SAVE MODEL CHECKPOINTS
+    #==========================================
+    if update % 10 == 0: #Checks whether update % 10 == 0
+
+        checkpoint_path = ( #Sets checkpoint path for use in the training process
+            f"models/lagrange_ppo_checkpoint_{update}.pth" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        torch.save( #Saves the model and training information to a checkpoint file
+            { #Continues the expression or argument list from the surrounding statement
+                "model_state_dict": agent.state_dict(), #Supplies the next argument or value in the surrounding expression
+                "optimizer_state_dict": optimizer.state_dict(), #Supplies the next argument or value in the surrounding expression
+
+                "observation_shape": observation_shape, #Supplies the next argument or value in the surrounding expression
+                "action_dim": action_dim, #Supplies the next argument or value in the surrounding expression
+
+                "seed": SEED, #Supplies the next argument or value in the surrounding expression
+                "update": update, #Supplies the next argument or value in the surrounding expression
+                "global_step": global_step, #Supplies the next argument or value in the surrounding expression
+
+                "lagrange_multiplier": lagrange_multiplier, #Supplies the next argument or value in the surrounding expression
+                "smoothed_rollout_cost": smoothed_rollout_cost, #Supplies the next argument or value in the surrounding expression
+                "cost_limit": COST_LIMIT, #Supplies the next argument or value in the surrounding expression
+
+                "episode_rewards": episode_rewards, #Supplies the next argument or value in the surrounding expression
+                "episode_costs": episode_costs, #Supplies the next argument or value in the surrounding expression
+                "episode_cost_rates": episode_cost_rates, #Supplies the next argument or value in the surrounding expression
+
+                "episode_collisions": episode_collisions, #Supplies the next argument or value in the surrounding expression
+                "episode_collision_warnings": episode_collision_warnings, #Supplies the next argument or value in the surrounding expression
+                "episode_margin_warnings": episode_margin_warnings, #Supplies the next argument or value in the surrounding expression
+                "episode_near_collision_warnings": episode_near_collision_warnings, #Supplies the next argument or value in the surrounding expression
+
+                "lambda_history": lambda_history, #Supplies the next argument or value in the surrounding expression
+                "rollout_cost_history": rollout_cost_history, #Supplies the next argument or value in the surrounding expression
+                "smoothed_cost_history": smoothed_cost_history #Continues the current operation
+            }, #Continues the expression or argument list from the surrounding statement
+            checkpoint_path #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Checkpoint saved: {checkpoint_path}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+    #==========================================
+    #TRAINING PROGRESS
+    #==========================================
+    if len(episode_rewards) > 0: #Checks whether len(episode_rewards) > 0
+        recent_rewards = episode_rewards[-100:] #Sets recent rewards for use in the training process
+        recent_lengths = episode_lengths[-100:] #Sets recent lengths for use in the training process
+        recent_speeds = episode_speeds[-100:] #Sets recent speeds for use in the training process
+
+        recent_collisions = episode_collisions[-100:] #Sets recent collisions for use in the training process
+
+        recent_collision_warnings = ( #Sets recent collision warnings for use in the training process
+            episode_collision_warnings[-100:] #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        recent_margin_warnings = ( #Sets recent margin warnings for use in the training process
+            episode_margin_warnings[-100:] #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        recent_near_collisions = ( #Sets recent near collisions for use in the training process
+            episode_near_collision_warnings[-100:] #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        recent_episode_costs = ( #Calculates or stores the safety-cost measurement
+            episode_cost_rates[-100:] #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        #==================================
+        #PERFORMANCE METRICS
+        #==================================
+        mean_reward = np.mean(recent_rewards) #Calculates the average of the collected values
+
+        mean_length = np.mean(recent_lengths) #Calculates the average of the collected values
+
+        mean_speed = np.mean(recent_speeds) #Calculates the average of the collected values
+
+        collision_rate = ( #Calculates the frequency of this event relative to episode length
+            np.mean(recent_collisions) * 100 #Calculates the average of the collected values
+        ) #Continues the expression or argument list from the surrounding statement
+
+        collision_warning_rate = ( #Calculates the frequency of this event relative to episode length
+            np.mean(recent_collision_warnings) * 100 #Calculates the average of the collected values
+        ) #Continues the expression or argument list from the surrounding statement
+
+        margin_warning_rate = ( #Calculates the frequency of this event relative to episode length
+            np.mean(recent_margin_warnings) * 100 #Calculates the average of the collected values
+        ) #Continues the expression or argument list from the surrounding statement
+
+        near_collision_rate = ( #Calculates the frequency of this event relative to episode length
+            np.mean(recent_near_collisions) * 100 #Calculates the average of the collected values
+        ) #Continues the expression or argument list from the surrounding statement
+
+        mean_episode_cost = np.mean( #Calculates the average of the collected values
+            recent_episode_costs #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        #Percentage of recent episodes whose
+        #average cost per timestep exceeds budget
+        episode_safety_violation_rate = ( #Calculates or stores the safety-cost measurement
+            np.mean( #Calculates the average of the collected values
+                np.array(recent_episode_costs) > COST_LIMIT #Continues the current operation
+            ) * 100 #Continues the expression or argument list from the surrounding statement
+        ) #Continues the expression or argument list from the surrounding statement
+
+        #==================================
+        #PRINT TRAINING PROGRESS
+        #==================================
+        print("\n" + "=" * 60) #Displays this information in the training output
+
+        print( #Displays this information in the training output
+            f"Update: {update}/{num_updates}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Timesteps: {global_step}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Completed Episodes: {episode_count}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print("-" * 60) #Displays this information in the training output
+
+        print( #Displays this information in the training output
+            f"Mean Reward (last 100): {mean_reward:.3f}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Mean Episode Length: {mean_length:.2f}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Mean Driving Speed: {mean_speed:.2f}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print("-" * 60) #Displays this information in the training output
+
+        print( #Displays this information in the training output
+            f"Collision Rate: {collision_rate:.2f}%" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Collision Warning Rate: {collision_warning_rate:.2f}%" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Collision-Margin Warning Rate: {margin_warning_rate:.2f}%" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Combined Near-Collision Warning Rate: {near_collision_rate:.2f}%" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print("-" * 60) #Displays this information in the training output
+
+        print( #Displays this information in the training output
+            f"Mean Rollout Cost: {mean_rollout_cost:.5f}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Smoothed Rollout Cost: {smoothed_rollout_cost:.5f}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Mean Episode Cost Rate: {mean_episode_cost:.5f}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Safety Budget: {COST_LIMIT:.5f}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Safety Violation Rate: {episode_safety_violation_rate:.2f}%" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print("-" * 60) #Displays this information in the training output
+
+        print( #Displays this information in the training output
+            f"Lagrange Multiplier: {lagrange_multiplier:.5f}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Constraint Violation: {constraint_violation:.5f}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print("-" * 60) #Displays this information in the training output
+
+        print( #Displays this information in the training output
+            f"Policy Loss: {np.mean(policy_losses):.5f}" #Calculates the average of the collected values
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Reward Value Loss: {np.mean(reward_value_losses):.5f}" #Calculates the average of the collected values
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Cost Value Loss: {np.mean(cost_value_losses):.5f}" #Calculates the average of the collected values
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Approx KL: {np.mean(approx_kls):.6f}" #Calculates the average of the collected values
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Clip Fraction: {np.mean(clip_fractions):.4f}" #Calculates the average of the collected values
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print("-" * 60) #Displays this information in the training output
+
+        print( #Displays this information in the training output
+            f"Terminated Episodes: {total_terminated}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print( #Displays this information in the training output
+            f"Truncated Episodes: {total_truncated}" #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+        print("=" * 60) #Displays this information in the training output
+
+    else: #Handles the alternative branch when the condition is false
+        print( #Displays this information in the training output
+            f"Update: {update}/{num_updates} | " #Continues the current operation
+            f"Timesteps: {global_step} | " #Continues the current operation
+            f"No completed episodes yet." #Continues the current operation
+        ) #Continues the expression or argument list from the surrounding statement
+
+#==========================================
+#SAVE FINAL TRAINED MODEL
+#==========================================
+torch.save( #Saves the model and training information to a checkpoint file
+    { #Continues the expression or argument list from the surrounding statement
+        "model_state_dict": agent.state_dict(), #Supplies the next argument or value in the surrounding expression
+        "optimizer_state_dict": optimizer.state_dict(), #Supplies the next argument or value in the surrounding expression
+
+        "observation_shape": observation_shape, #Supplies the next argument or value in the surrounding expression
+        "action_dim": action_dim, #Supplies the next argument or value in the surrounding expression
+
+        "seed": SEED, #Supplies the next argument or value in the surrounding expression
+        "total_timesteps": global_step, #Supplies the next argument or value in the surrounding expression
+
+        "lagrange_multiplier": lagrange_multiplier, #Supplies the next argument or value in the surrounding expression
+        "smoothed_rollout_cost": smoothed_rollout_cost, #Supplies the next argument or value in the surrounding expression
+        "cost_limit": COST_LIMIT, #Supplies the next argument or value in the surrounding expression
+
+        "episode_rewards": episode_rewards, #Supplies the next argument or value in the surrounding expression
+        "episode_costs": episode_costs, #Supplies the next argument or value in the surrounding expression
+        "episode_cost_rates": episode_cost_rates, #Supplies the next argument or value in the surrounding expression
+
+        "episode_lengths": episode_lengths, #Supplies the next argument or value in the surrounding expression
+        "episode_speeds": episode_speeds, #Supplies the next argument or value in the surrounding expression
+
+        "episode_collisions": episode_collisions, #Supplies the next argument or value in the surrounding expression
+        "episode_collision_warnings": episode_collision_warnings, #Supplies the next argument or value in the surrounding expression
+        "episode_margin_warnings": episode_margin_warnings, #Supplies the next argument or value in the surrounding expression
+        "episode_near_collision_warnings": episode_near_collision_warnings, #Supplies the next argument or value in the surrounding expression
+
+        "lambda_history": lambda_history, #Supplies the next argument or value in the surrounding expression
+        "rollout_cost_history": rollout_cost_history, #Supplies the next argument or value in the surrounding expression
+        "smoothed_cost_history": smoothed_cost_history, #Supplies the next argument or value in the surrounding expression
+        "safety_violation_history": safety_violation_history, #Supplies the next argument or value in the surrounding expression
+
+        "update": num_updates #Continues the current operation
+    }, #Continues the expression or argument list from the surrounding statement
+    "models/lagrange_ppo.pth" #Continues the current operation
+) #Continues the expression or argument list from the surrounding statement
+
+print("\nLagrangian PPO training completed.") #Displays this information in the training output
+
+print( #Displays this information in the training output
+    "Final model saved as models/lagrange_ppo.pth" #Continues the current operation
+) #Continues the expression or argument list from the surrounding statement
+
+print( #Displays this information in the training output
+    f"Final Lagrange multiplier: {lagrange_multiplier:.5f}" #Continues the current operation
+) #Continues the expression or argument list from the surrounding statement
+
+print( #Displays this information in the training output
+    f"Final smoothed safety cost: {smoothed_rollout_cost:.5f}" #Continues the current operation
+) #Continues the expression or argument list from the surrounding statement
+
+env.close() #Closes the environment after training is complete
