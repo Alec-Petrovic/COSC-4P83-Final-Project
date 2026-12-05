@@ -1,35 +1,35 @@
-class LagrangianActorCritic(nn.Module):
-    def __init__(self, observation_shape, action_dim):
-        super().__init__()
+class LagrangianActorCritic(nn.Module): #Defines the actor-critic neural network for PPO Lagrangian
+    def __init__(self, observation_shape, action_dim): #Initializes the network using the observation shape and number of actions
+        super().__init__() #Initializes the parent PyTorch module
 
-        input_dim = int(
-            torch.tensor(observation_shape).prod().item()
+        input_dim = int( #Calculates the total number of input features
+            torch.tensor(observation_shape).prod().item() #Multiplies all observation dimensions together
         )
 
-        # Three fully separate networks: no gradient interference
-        self.actor = make_mlp(input_dim, action_dim, output_gain=0.01)
-        self.reward_critic = make_mlp(input_dim, 1, output_gain=1.0)
-        self.cost_critic = make_mlp(input_dim, 1, output_gain=1.0)
+        #Three separate networks for the actor, reward critic, and cost critic
+        self.actor = make_mlp(input_dim, action_dim, output_gain=0.01) #Creates the actor network to output action logits
+        self.reward_critic = make_mlp(input_dim, 1, output_gain=1.0) #Creates the reward critic to estimate expected rewards
+        self.cost_critic = make_mlp(input_dim, 1, output_gain=1.0) #Creates the cost critic to estimate expected costs
 
-    def forward(self, observation):
-        return (
-            self.actor(observation),
-            self.reward_critic(observation),
-            self.cost_critic(observation),
+    def forward(self, observation): #Passes the observation through all three networks
+        return ( #Returns the action logits, reward value, and cost value
+            self.actor(observation), #Gets the action logits from the actor network
+            self.reward_critic(observation), #Gets the estimated reward value
+            self.cost_critic(observation), #Gets the estimated cost value
         )
 
-    def get_action_and_value(self, observation, action=None):
-        action_logits, reward_value, cost_value = self.forward(observation)
+    def get_action_and_value(self, observation, action=None): #Gets an action and calculates its associated policy and value information
+        action_logits, reward_value, cost_value = self.forward(observation) #Gets the outputs from all three networks
 
-        distribution = Categorical(logits=action_logits)
+        distribution = Categorical(logits=action_logits) #Creates a categorical probability distribution over the available actions
 
-        if action is None:
-            action = distribution.sample()
+        if action is None: #Checks if an action was not provided
+            action = distribution.sample() #Samples an action from the probability distribution
 
-        return (
-            action,
-            distribution.log_prob(action),
-            distribution.entropy(),
-            reward_value.squeeze(-1),
-            cost_value.squeeze(-1),
+        return ( #Returns the action and its associated statistics
+            action, #Returns the selected action
+            distribution.log_prob(action), #Calculates the log probability of the selected action
+            distribution.entropy(), #Calculates the entropy of the action distribution
+            reward_value.squeeze(-1), #Removes the final dimension from the reward value
+            cost_value.squeeze(-1), #Removes the final dimension from the cost value
         )
