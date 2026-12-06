@@ -1,0 +1,848 @@
+import os
+import math
+import random
+from collections import deque
+
+import gymnasium as gym
+import highway_env
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+
+# ==========================================
+# CONTEXT PARAMETERS
+# ==========================================
+CONTEXT_RADIUS = 100.0
+MAX_CONTEXT_VEHICLES = 10.0
+SPEED_NORMALIZER = 40.0
+ACCELERATION_NORMALIZER = 6.0
+CONTEXT_DIM = 4
+
+
+# ==========================================
+# CONTEXT FUNCTION
+# Reused from Context-Conditioned PPO
+# ==========================================
+def get_context(env):
+    """Return [density, oncoming count, mean speed, acceleration proxy]."""
+
+    base_env = env.unwrapped
+    ego = base_env.vehicle
+
+    ego_direction = np.array(
+        [np.cos(ego.heading), np.sin(ego.heading)],
+        dtype=np.float32
+    )
+
+    nearby = []
+    oncoming = []
+
+    for other in base_env.road.vehicles:
+        if other is ego:
+            continue
+
+        distance = float(
+            np.linalg.norm(other.position - ego.position)
+        )
+
+        if distance > CONTEXT_RADIUS:
+            continue
+
+        nearby.append(other)
+
+        velocity = np.asarray(
+            other.velocity,
+            dtype=np.float32
+        )
+
+        if float(np.dot(velocity, ego_direction)) < 0.0:
+            oncoming.append(other)
+
+    density = min(
+        len(nearby) / MAX_CONTEXT_VEHICLES,
+        1.0
+    )
+
+    oncoming_count = min(
+        len(oncoming) / MAX_CONTEXT_VEHICLES,
+        1.0
+    )
+
+    if nearby:
+        mean_speed = np.clip(
+            np.mean([float(v.speed) for v in nearby])
+            / SPEED_NORMALIZER,
+            0.0,
+            1.0
+        )
+
+        # Proxy only: mean magnitude of current commanded
+        # acceleration. It does not represent latent driver intent.
+        acceleration_proxy = np.mean([
+            min(
+                abs(
+                    float(
+                        (getattr(v, "action", None) or {}).get(
+                            "acceleration", 0.0
+                        )
+                    )
+                ) / ACCELERATION_NORMALIZER,
+                1.0
+            )
+            for v in nearby
+        ])
+
+    else:
+        mean_speed = 0.0
+        acceleration_proxy = 0.0
+
+    return np.asarray(
+        [
+            density,
+            oncoming_count,
+            mean_speed,
+            acceleration_proxy
+        ],
+        dtype=np.float32
+    )
+
+
+# ==========================================
+# DQN HYPERPARAMETERS
+# ==========================================
+SEED = 42
+
+TOTAL_TIMESTEPS = 200_000
+
+GAMMA = 0.99
+LEARNING_RATE = 0.00025
+
+# Boltzmann exploration.
+INITIAL_TAU = 2.0
+TAU_MIN = 0.05
+TAU_DECAY = 0.999
+
+# DQN experience collection and replay.
+COLLECTION_STEPS = 256
+BATCH_SIZE = 64
+REPLAY_BATCHES = 4
+GRADIENT_UPDATES = 1
+REPLAY_CAPACITY = 50_000
+
+# Update target network every 10,000 environment steps.
+TARGET_UPDATE_FREQUENCY = 10_000
+
+MAX_GRAD_NORM = 1.0
+
+
+# ==========================================
+# DEVICE AND RANDOM SEEDS
+# ==========================================
+device = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+
+torch.set_num_threads(1)
+
+print("Using device:", device)
+
+
+# ==========================================
+# ENVIRONMENT INITIALIZATION
+# ==========================================
+env = make_environment()
+
+env.action_space.seed(SEED)
+
+observation_shape = env.observation_space.shape
+action_dim = env.action_space.n
+
+print("Observation shape:", observation_shape)
+print("Number of actions:", action_dim)
+print("Context dimension:", CONTEXT_DIM)
+
+assert action_dim == 5, "Expected five discrete actions."
+
+observation, info = env.reset(seed=SEED)
+context = get_context(env)
+
+print("Initial context:", context)
+
+
+# ==========================================
+# INITIALIZE Q-NETWORKS
+# ==========================================
+q_network = ContextQNetwork(
+    observation_shape,
+    CONTEXT_DIM,
+    action_dim
+).to(device)
+
+target_network = ContextQNetwork(
+    observation_shape,
+    CONTEXT_DIM,
+    action_dim
+).to(device)
+
+# Initially, both networks have identical weights.
+target_network.load_state_dict(
+    q_network.state_dict()
+)
+
+# The target network is only used to calculate targets.
+target_network.eval()
+
+optimizer = optim.Adam(
+    q_network.parameters(),
+    lr=LEARNING_RATE
+)
+
+loss_function = nn.MSELoss()
+
+
+# ==========================================
+# EXPERIENCE REPLAY MEMORY
+# ==========================================
+# Each experience contains:
+#
+# (observation, context, action, reward,
+#  next_observation, next_context, terminated)
+#
+# The terminated flag is used to determine whether
+# the target Q-value should bootstrap from the next state.
+#
+# Truncation does not prevent bootstrapping.
+
+replay_memory = deque(
+    maxlen=REPLAY_CAPACITY
+)
+
+
+# ==========================================
+# HELPER FUNCTIONS
+# ==========================================
+def to_tensor(array):
+    return torch.as_tensor(
+        np.asarray(array),
+        dtype=torch.float32,
+        device=device
+    )
+
+
+# ==========================================
+# BOLTZMANN ACTION SELECTION
+# ==========================================
+def boltzmann_policy(observation, context, tau):
+
+    observation_tensor = to_tensor(
+        observation
+    ).unsqueeze(0)
+
+    context_tensor = to_tensor(
+        context
+    ).unsqueeze(0)
+
+    with torch.no_grad():
+
+        q_values = q_network(
+            observation_tensor,
+            context_tensor
+        ).squeeze(0)
+
+    q_values = q_values.cpu().numpy()
+
+    # Divide Q-values by temperature.
+    scaled_q = q_values / tau
+
+    # Numerical stability normalization.
+    scaled_q -= np.max(scaled_q)
+
+    probabilities = np.exp(scaled_q)
+
+    probabilities /= np.sum(probabilities)
+
+    # Sample an action according to Boltzmann probabilities.
+    action = np.random.choice(
+        action_dim,
+        p=probabilities
+    )
+
+    return action
+
+
+# ==========================================
+# EXPERIENCE REPLAY
+# ==========================================
+def experience_replay(batch):
+
+    # Extract the seven components from each experience.
+    (
+        observations,
+        contexts,
+        actions,
+        rewards,
+        next_observations,
+        next_contexts,
+        terminals
+    ) = zip(*batch)
+
+    # Convert observations and contexts to tensors.
+    observations = to_tensor(
+        np.asarray(observations)
+    )
+
+    contexts = to_tensor(
+        np.asarray(contexts)
+    )
+
+    next_observations = to_tensor(
+        np.asarray(next_observations)
+    )
+
+    next_contexts = to_tensor(
+        np.asarray(next_contexts)
+    )
+
+    # Actions must be integer tensors for gather().
+    actions = torch.as_tensor(
+        actions,
+        dtype=torch.long,
+        device=device
+    ).unsqueeze(1)
+
+    rewards = to_tensor(rewards)
+
+    terminals = to_tensor(terminals)
+
+    # ======================================
+    # CURRENT Q-VALUES
+    # ======================================
+    # Calculate Q(s, context, a) for the actions
+    # actually taken in the sampled experiences.
+
+    current_q = q_network(
+        observations,
+        contexts
+    ).gather(
+        1,
+        actions
+    ).squeeze(1)
+
+    # ======================================
+    # TARGET Q-VALUES
+    # ======================================
+    with torch.no_grad():
+
+        # Calculate the maximum target-network Q-value
+        # for each next observation and its corresponding context.
+        next_q = target_network(
+            next_observations,
+            next_contexts
+        ).max(dim=1)[0]
+
+        # DQN target:
+        #
+        # reward + gamma * (1 - terminated) * max_a Q_target(s', c', a)
+        #
+        # Only true termination prevents bootstrapping.
+        # Truncated episodes still bootstrap.
+
+        targets = (
+            rewards
+            + GAMMA * (1.0 - terminals) * next_q
+        )
+
+    # ======================================
+    # LOSS
+    # ======================================
+    loss = loss_function(
+        current_q,
+        targets
+    )
+
+    # ======================================
+    # BACKPROPAGATION
+    # ======================================
+    optimizer.zero_grad()
+
+    loss.backward()
+
+    nn.utils.clip_grad_norm_(
+        q_network.parameters(),
+        MAX_GRAD_NORM
+    )
+
+    optimizer.step()
+
+    return loss.item()
+
+
+# ==========================================
+# INITIALIZE TRAINING STATISTICS
+# ==========================================
+global_step = 0
+episode_count = 0
+
+tau = INITIAL_TAU
+
+# Current episode statistics.
+episode_reward = 0.0
+episode_length = 0
+
+episode_speed_sum = 0.0
+episode_speed_steps = 0
+
+episode_collision_warning_steps = 0
+episode_margin_warning_steps = 0
+episode_any_warning_steps = 0
+
+# Completed episode statistics.
+episode_rewards = []
+episode_lengths = []
+episode_speeds = []
+episode_collisions = []
+
+episode_collision_warnings = []
+episode_margin_warnings = []
+episode_near_collision_warnings = []
+
+total_terminated = 0
+total_truncated = 0
+
+# Store DQN-specific training statistics.
+q_losses = []
+temperature_history = []
+
+os.makedirs("models", exist_ok=True)
+
+
+# ==========================================
+# DQN TRAINING LOOP
+# ==========================================
+num_updates = math.ceil(
+    TOTAL_TIMESTEPS / COLLECTION_STEPS
+)
+
+for update in range(1, num_updates + 1):
+
+    # ======================================
+    # COLLECT EXPERIENCES
+    # ======================================
+    steps_this_iteration = min(
+        COLLECTION_STEPS,
+        TOTAL_TIMESTEPS - global_step
+    )
+
+    previous_global_step = global_step
+
+    for step in range(steps_this_iteration):
+
+        global_step += 1
+
+        # ==================================
+        # SELECT ACTION
+        # ==================================
+        action = boltzmann_policy(
+            observation,
+            context,
+            tau
+        )
+
+        # ==================================
+        # EXECUTE ACTION
+        # ==================================
+        (
+            next_observation,
+            reward,
+            terminated,
+            truncated,
+            info
+        ) = env.step(action)
+
+        done = terminated or truncated
+
+        vehicle = env.unwrapped.vehicle
+
+        # Calculate context corresponding to the next observation.
+        next_context = get_context(env)
+
+        # ==================================
+        # STORE EXPERIENCE
+        # ==================================
+        replay_memory.append(
+            (
+                observation.copy(),
+                context.copy(),
+                action,
+                float(reward),
+                next_observation.copy(),
+                next_context.copy(),
+                float(terminated)
+            )
+        )
+
+        # ==================================
+        # TRACK SPEED
+        # ==================================
+        episode_speed_sum += vehicle.speed
+        episode_speed_steps += 1
+
+        # ==================================
+        # DETECT TTC WARNINGS
+        # ==================================
+        # Row 1 is the actual current ego-speed row.
+        # Column 1 is the current lane.
+
+        current_speed_ttc = next_observation[1]
+        current_lane_ttc = current_speed_ttc[1]
+
+        # Inspect the first two TTC time bins.
+        collision_warning = np.any(
+            current_lane_ttc[:2] == 1.0
+        )
+
+        margin_warning = np.any(
+            current_lane_ttc[:2] == 0.5
+        )
+
+        # ==================================
+        # TRACK WARNING FREQUENCIES
+        # ==================================
+        if collision_warning:
+            episode_collision_warning_steps += 1
+
+        if margin_warning:
+            episode_margin_warning_steps += 1
+
+        # Count each timestep only once for the combined metric.
+        if collision_warning or margin_warning:
+            episode_any_warning_steps += 1
+
+        # ==================================
+        # TRACK REWARD AND EPISODE LENGTH
+        # ==================================
+        episode_reward += reward
+        episode_length += 1
+
+        # ==================================
+        # EPISODE TERMINATION
+        # ==================================
+        if done:
+
+            episode_count += 1
+
+            if terminated:
+                total_terminated += 1
+
+            elif truncated:
+                total_truncated += 1
+
+            # Store episode reward and length.
+            episode_rewards.append(episode_reward)
+            episode_lengths.append(episode_length)
+
+            # Average speed during the episode.
+            average_episode_speed = (
+                episode_speed_sum
+                / max(episode_speed_steps, 1)
+            )
+
+            episode_speeds.append(
+                average_episode_speed
+            )
+
+            # Whether the ego vehicle crashed.
+            episode_collisions.append(
+                int(vehicle.crashed)
+            )
+
+            # Warning frequencies.
+            collision_warning_rate = (
+                episode_collision_warning_steps
+                / max(episode_length, 1)
+            )
+
+            margin_warning_rate = (
+                episode_margin_warning_steps
+                / max(episode_length, 1)
+            )
+
+            near_collision_rate = (
+                episode_any_warning_steps
+                / max(episode_length, 1)
+            )
+
+            episode_collision_warnings.append(
+                collision_warning_rate
+            )
+
+            episode_margin_warnings.append(
+                margin_warning_rate
+            )
+
+            episode_near_collision_warnings.append(
+                near_collision_rate
+            )
+
+            # ==================================
+            # RESET EPISODE STATISTICS
+            # ==================================
+            episode_reward = 0.0
+            episode_length = 0
+
+            episode_speed_sum = 0.0
+            episode_speed_steps = 0
+
+            episode_collision_warning_steps = 0
+            episode_margin_warning_steps = 0
+            episode_any_warning_steps = 0
+
+            # Reset the environment and obtain a new context.
+            observation, info = env.reset()
+            context = get_context(env)
+
+        else:
+
+            # Continue using the next observation and context.
+            observation = next_observation
+            context = next_context
+
+    # ======================================
+    # EXPERIENCE REPLAY UPDATES
+    # ======================================
+    iteration_losses = []
+
+    # Wait until enough experiences are available.
+    if len(replay_memory) >= BATCH_SIZE:
+
+        # Sample B batches from replay memory.
+        for b in range(REPLAY_BATCHES):
+
+            batch = random.sample(
+                replay_memory,
+                BATCH_SIZE
+            )
+
+            # Perform U gradient updates using this batch.
+            for u in range(GRADIENT_UPDATES):
+
+                loss = experience_replay(batch)
+
+                iteration_losses.append(loss)
+                q_losses.append(loss)
+
+    # ======================================
+    # DECAY BOLTZMANN TEMPERATURE
+    # ======================================
+    tau = max(
+        TAU_MIN,
+        tau * TAU_DECAY
+    )
+
+    temperature_history.append(tau)
+
+    # ======================================
+    # UPDATE TARGET NETWORK
+    # ======================================
+    # Update when a target-update boundary has been crossed.
+    # This also handles collection intervals that cross a boundary.
+
+    if (
+        global_step // TARGET_UPDATE_FREQUENCY
+        >
+        previous_global_step // TARGET_UPDATE_FREQUENCY
+    ):
+
+        target_network.load_state_dict(
+            q_network.state_dict()
+        )
+
+        print(
+            f"Target network updated at timestep {global_step}."
+        )
+
+    # ======================================
+    # SAVE MODEL CHECKPOINTS
+    # ======================================
+    if update % 10 == 0:
+
+        checkpoint_path = (
+            f"models/context_dqn_checkpoint_{update}.pth"
+        )
+
+        torch.save(
+            {
+                "q_network_state_dict": q_network.state_dict(),
+                "target_network_state_dict": target_network.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+
+                "observation_shape": observation_shape,
+                "action_dim": action_dim,
+                "context_dim": CONTEXT_DIM,
+
+                "context_radius": CONTEXT_RADIUS,
+                "max_context_vehicles": MAX_CONTEXT_VEHICLES,
+                "speed_normalizer": SPEED_NORMALIZER,
+                "acceleration_normalizer": ACCELERATION_NORMALIZER,
+
+                "seed": SEED,
+                "update": update,
+                "global_step": global_step,
+                "tau": tau
+            },
+            checkpoint_path
+        )
+
+        print(
+            f"Checkpoint saved: {checkpoint_path}"
+        )
+
+    # ======================================
+    # TRAINING PROGRESS
+    # ======================================
+    if len(episode_rewards) > 0:
+
+        recent_rewards = episode_rewards[-100:]
+        recent_lengths = episode_lengths[-100:]
+        recent_speeds = episode_speeds[-100:]
+        recent_collisions = episode_collisions[-100:]
+
+        recent_collision_warnings = (
+            episode_collision_warnings[-100:]
+        )
+
+        recent_margin_warnings = (
+            episode_margin_warnings[-100:]
+        )
+
+        recent_near_collisions = (
+            episode_near_collision_warnings[-100:]
+        )
+
+        mean_reward = np.mean(recent_rewards)
+        mean_length = np.mean(recent_lengths)
+        mean_speed = np.mean(recent_speeds)
+
+        collision_rate = (
+            np.mean(recent_collisions) * 100
+        )
+
+        collision_warning_rate = (
+            np.mean(recent_collision_warnings) * 100
+        )
+
+        margin_warning_rate = (
+            np.mean(recent_margin_warnings) * 100
+        )
+
+        near_collision_rate = (
+            np.mean(recent_near_collisions) * 100
+        )
+
+        mean_q_loss = (
+            np.mean(iteration_losses)
+            if iteration_losses
+            else float("nan")
+        )
+
+        print("\n" + "=" * 55)
+        print(f"Update: {update}/{num_updates}")
+        print(f"Timesteps: {global_step}")
+        print(f"Completed Episodes: {episode_count}")
+        print("-" * 55)
+
+        print(f"Mean Reward (last 100): {mean_reward:.3f}")
+        print(f"Mean Episode Length: {mean_length:.2f}")
+        print(f"Mean Driving Speed: {mean_speed:.2f}")
+
+        print(f"Collision Rate: {collision_rate:.2f}%")
+
+        print(
+            f"Collision Warning Rate: "
+            f"{collision_warning_rate:.2f}%"
+        )
+
+        print(
+            f"Collision-Margin Warning Rate: "
+            f"{margin_warning_rate:.2f}%"
+        )
+
+        print(
+            f"Combined Near-Collision Warning Rate: "
+            f"{near_collision_rate:.2f}%"
+        )
+
+        print("-" * 55)
+
+        print(f"Mean Q-Loss (this update): {mean_q_loss:.6f}")
+        print(f"Boltzmann Temperature: {tau:.4f}")
+        print(f"Replay Memory Size: {len(replay_memory)}")
+
+        print("-" * 55)
+
+        print(f"Terminated Episodes: {total_terminated}")
+        print(f"Truncated Episodes: {total_truncated}")
+
+        print("=" * 55)
+
+    else:
+
+        print(
+            f"Update: {update}/{num_updates} | "
+            f"Timesteps: {global_step} | "
+            f"No completed episodes yet."
+        )
+
+
+# ==========================================
+# SAVE FINAL TRAINED MODEL
+# ==========================================
+torch.save(
+    {
+        "q_network_state_dict": q_network.state_dict(),
+        "target_network_state_dict": target_network.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+
+        "observation_shape": observation_shape,
+        "action_dim": action_dim,
+        "context_dim": CONTEXT_DIM,
+
+        "context_radius": CONTEXT_RADIUS,
+        "max_context_vehicles": MAX_CONTEXT_VEHICLES,
+        "speed_normalizer": SPEED_NORMALIZER,
+        "acceleration_normalizer": ACCELERATION_NORMALIZER,
+
+        "seed": SEED,
+        "total_timesteps": global_step,
+        "final_temperature": tau,
+
+        "episode_rewards": episode_rewards,
+        "episode_lengths": episode_lengths,
+        "episode_speeds": episode_speeds,
+        "episode_collisions": episode_collisions,
+
+        "episode_collision_warnings": episode_collision_warnings,
+        "episode_margin_warnings": episode_margin_warnings,
+        "episode_near_collision_warnings": episode_near_collision_warnings,
+
+        "q_losses": q_losses,
+        "temperature_history": temperature_history,
+
+        "total_terminated": total_terminated,
+        "total_truncated": total_truncated
+    },
+    "models/context_dqn_highway.pth"
+)
+
+print("\nContextual DQN training completed.")
+print("Final model saved as models/context_dqn_highway.pth")
+
+env.close()
