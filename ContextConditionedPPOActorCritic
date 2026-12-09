@@ -1,0 +1,50 @@
+#IMPORTANT, this code should probably be run using the layer_init() and make_mlp() methods from BaselineActorCritic
+
+#Below network architecture very similar to one above, but networks are passed an
+#additional context vector along with the observation for Context-conditioned PPO
+class ContextActorCritic(nn.Module):
+    def __init__(self, observation_shape, action_dim, context_dim): #Constructor that receives the observation dimensions, context dimensions, and number of possible actions
+        super().__init__() #Initializes the parent nn.Module class so PyTorch can track the network's layers and parameters
+
+        #exact same as input_dim in ActorCritic class
+        observation_dim = int(torch.tensor(observation_shape).prod().item())
+
+        # 45 (from observation) + 4 (from context vector) = 49 (given to actor & critic networks)
+        combined_input_dim = observation_dim + context_dim
+
+        #Creates the Actor network, which outputs one logit for each possible action; the small gain helps start with a near-uniform action distribution
+        self.actor = make_mlp(combined_input_dim, action_dim, output_gain=0.01)
+
+        #Creates the Critic network, which outputs a single estimated value for the current state
+        self.critic = make_mlp(combined_input_dim, 1, output_gain=1.0)
+
+    #Define forward propagation method
+    #Automatically called when we execute agent(observation)
+    def forward(self, observation, context):
+
+        #flatten each observation in the batch
+        #this changes the shape of the observation from (batch_size, 3, 3, 5)
+        #to (batch_size, 45)
+        #(the -1 here does 3*3*5 calculation for us, it tells Pytorch to figure out
+        #the size of the observation automatically)
+        #observation.shape[0] is the batch_size
+        observation = observation.reshape(observation.shape[0], -1)
+        context = context.reshape(context.shape[0], -1) #doing the same for context as we do for observation
+
+        #concatenate observation & context to form one flattened vector (size is 49)
+        #and input this to actor and critic networks
+        conditioned_input = torch.cat([observation, context], dim=1)
+        return self.actor(conditioned_input), self.critic(conditioned_input)
+
+    #exact same as get_action_and_value() from the ActorCritic class
+    def get_action_and_value(self, observation, context, action=None):  #Defines a function that gets an action, its log probability, the policy entropy, and the estimated state value
+        action_logits, state_value = self.forward(observation, context) #Runs the observation through the Actor and Critic to obtain action logits and a state value estimate
+        distribution = Categorical(logits=action_logits) #Converts the Actor's logits into a categorical probability distribution over the available discrete actions
+        if action is None: #Checks whether an action was provided; if not, the network needs to select one
+            action = distribution.sample() #Randomly samples an action according to the probabilities produced by the Actor
+
+        #Returns all information needed by the PPO algorithm.
+        return (action, #The selected action.
+                distribution.log_prob(action), #The logarithm of the probability assigned to the selected action; used when calculating the PPO policy loss
+                distribution.entropy(), #Measures the randomness of the action distribution; used as an entropy bonus to encourage exploration
+                state_value.squeeze(-1))#Returns the Critic's estimated state value, removing the final dimension of size 1
