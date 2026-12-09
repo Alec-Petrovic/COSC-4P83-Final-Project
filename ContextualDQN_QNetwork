@@ -1,0 +1,50 @@
+#I don't believe this needs to be ran with either the layer_init or make_mpl functions
+
+#this is the Q-netork used for Contextual DQN
+class ContextQNetwork(nn.Module):
+
+    def __init__(self, observation_shape, context_dim,action_dim):
+
+        #initialize the parent nn.Module class so that pytorch can correctly
+        #track the network's layers, parameters, and gradients
+        super(ContextQNetwork, self).__init__()
+
+        #flatten the TimeToCollision observation.
+        #observation_shape is 3*3*5, np.prod multiplies these together
+        #meaning each observation contains 45 values
+        observation_dim = int(np.prod(observation_shape))
+
+        # 45 (from observation) + 4 (from context vector) = 49 (given to Q network)
+        input_dim = observation_dim + context_dim
+
+        #q-network
+        #nn.Sequential applies each layer in the order in which it is defined
+        self.network = nn.Sequential(
+            nn.Linear(input_dim, 128),
+            nn.ReLU(),
+            nn.Linear(128, 128),
+            nn.ReLU(),
+            #each q-value estimates the expected discounted return associated
+            #with taking that action in the current observation & context
+            nn.Linear(128, action_dim)
+        )
+
+    #Define forward propagation method
+    #Automatically called when we execute agent(observation)
+    def forward(self, observation, context):
+
+        #flatten each observation in the batch
+        #this changes the shape of the observation from (batch_size, 3, 3, 5)
+        #to (batch_size, 45)
+        #(the -1 here does 3*3*5 calculation for us, it tells Pytorch to figure out
+        #the size of the observation automatically)
+        #observation.shape[0] is the batch_size
+        observation = observation.reshape(observation.shape[0], -1)
+
+        #concatenate observation and context.
+        #as a result, combined_input has the size (batch_size, 49)
+        combined_input = torch.cat([observation, context],dim=1)
+
+        #pass the combined input to the network, which outputs (batch_size, action_dim)
+        #where each row contains the q-values for all 5 actions
+        return self.network(combined_input)
