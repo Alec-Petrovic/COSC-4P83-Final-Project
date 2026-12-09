@@ -10,160 +10,246 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-# ==========================================
-# CONTEXT PARAMETERS
-# ==========================================
+"""
+The context describes additional characteristics of the environment
+that are not explicitly provided by the observation given to the actor critic networks.
+
+The context given to the actor critic network contains these four values:
+
+1. Nearby vehicle density
+2. Number of nearby oncoming vehicles
+3. Average speed of nearby vehicles
+4. Average magnitude of nearby vehicle's commanded acceleration
+
+These values are calculated using what we are already given from the environment
+"""
+
+#only consider calculating context metrics for nearby vehicles if they are within
+#100 meters of the vehicle being trained
 CONTEXT_RADIUS = 100.0
+
+#this is used to normalize the number of nearby vehicles
+#(ex. 5 nearby vehicles produces a density value of 5/10 = 0.5)
 MAX_CONTEXT_VEHICLES = 10.0
+
+#this is used to normalize vehicle speeds
+#(ex. a speed of 20 m/s produces a normalized value of 0.5)
 SPEED_NORMALIZER = 40.0
+
+#used to normalize the vehicles "commanded acceleration"
+#(i.e., the acceleration value the vehicle is currently being told to apply, 
+#this value varies depending on which action the vehicle takes ("slower", "faster", etc))
 ACCELERATION_NORMALIZER = 6.0
+
+#context vector is size 4 (4 context features are passed to actor and critic networks)
 CONTEXT_DIM = 4
 
-
-# ==========================================
-# CONTEXT FUNCTION
-# Reused from Context-Conditioned PPO
-# ==========================================
+"""
+This function builds and returns the context vector that is passed to the actor and critic
+as additional information. This context vector describes the vehicles current and local trafic
+situation
+"""
 def get_context(env):
-    """Return [density, oncoming count, mean speed, acceleration proxy]."""
 
+    #unwrap the environment and the internal vehicle data
     base_env = env.unwrapped
+
+    #the "ego vehicle" is the vehicle our agent controls
     ego = base_env.vehicle
 
+    #calculating the direction the vehicle is facing
+    #a heading is an angle in radians, converting this to a 2D direction vector
+    #makes it possible to compare the direction of other vehicles to our vehicle
+    #cos(heading) gives the x-direction component
+    #sin(heading) gives the y-direction component
     ego_direction = np.array(
-        [np.cos(ego.heading), np.sin(ego.heading)],
-        dtype=np.float32
+        [np.cos(ego.heading), np.sin(ego.heading)], dtype=np.float32
     )
 
+    #all other vehicles that are within 100 meters of our vehicle are added to this list
     nearby = []
+
+    #all other vehicles that are within 100 meters of our vehicle and are
+    #driving in the opposite direction of our vehicle are added to this list
     oncoming = []
 
+    #iterate thorugh every vehicle that is on the road
     for other in base_env.road.vehicles:
+
+        #don't include out own vehicles information in the context vector
         if other is ego:
             continue
 
-        distance = float(
-            np.linalg.norm(other.position - ego.position)
-        )
+        #calculate the euclidean distance between our vehicle and the other
+        #vehicle currently being analyzed
+        #.position gives each vehicles x and y coordinates
+        distance = float(np.linalg.norm(other.position - ego.position))
 
+        #ignore vehicles that are not within 100 meters of our vehicle
         if distance > CONTEXT_RADIUS:
             continue
 
+        #add vehciles within 100 meters of our vehicle to this list
         nearby.append(other)
 
-        velocity = np.asarray(
-            other.velocity,
-            dtype=np.float32
-        )
+        #obtain the velocity vector of the other vehicle
+        velocity = np.asarray(other.velocity, dtype=np.float32)
 
+        #the dot product of these two matrices compares the direction of the other
+        #vehicles velocity with our vehicles direction
+        #a negative dot product indicates that the other vehicle is travelling in the opposite direction
+        #this is used to identify oncoming vehicles within 100 meters, and these are added to the 'omcoming' list
         if float(np.dot(velocity, ego_direction)) < 0.0:
             oncoming.append(other)
 
-    density = min(
-        len(nearby) / MAX_CONTEXT_VEHICLES,
-        1.0
-    )
+    """
+    First context feature: nearby vehicle density
+    This is calculated by dividing the number of nearby vehicles by our normalization constant (which is 10)
+    use min() to ensure this value is never greater than 1
+    """
+    density = min(len(nearby) / MAX_CONTEXT_VEHICLES, 1.0)
 
-    oncoming_count = min(
-        len(oncoming) / MAX_CONTEXT_VEHICLES,
-        1.0
-    )
+    """
+    Second context feature: Nearby oncoming vehicle count
+    This gives the actor and critic info about how many nearby vehicles
+    are travelling against the ego vehicles direction
+    (these values are also normalized between 0 and 1)
+    """
+    oncoming_count = min(len(oncoming) / MAX_CONTEXT_VEHICLES, 1.0)
 
+    #Third and fourth context features: average speed & average magnitude of commanded acceleration
+    #(commanded acceleration = the acceleration the vehicle is supposed to be going, which may be
+    #different than the vehicles actual velocity)
     if nearby:
-        mean_speed = np.clip(
-            np.mean([float(v.speed) for v in nearby])
-            / SPEED_NORMALIZER,
-            0.0,
-            1.0
-        )
 
-        # Proxy only: mean magnitude of current commanded
-        # acceleration. It does not represent latent driver intent.
+        #calculate the average speed of all nearby vehicles
+        #this value is clipped to ensure the normalized value is between 0 and 1
+        mean_speed = np.clip(
+            np.mean([float(v.speed) for v in nearby]) / SPEED_NORMALIZER,
+            0.0, 1.0
+        )
+        """
+        Calculate an acceleration proxy for nearby vehicles.
+        In this environment, a vehicle's action may contain an
+        "acceleration" command. getattr() safely retrieves the
+        action attribute if it exists.
+        If the vehicle has no action attribute, None is returned.
+        The "or {}" expression then provides an empty dictionary.
+        Finally, get("acceleration", 0.0) retrieves the commanded
+        acceleration, using 0.0 if the key does not exist.
+        abs() means that both positive and negative acceleration
+        commands contribute to the magnitude.
+        This is a proxy based on commanded acceleration. It is
+        not a direct measurement of actual physical acceleration.
+        """
         acceleration_proxy = np.mean([
             min(
-                abs(
-                    float(
-                        (getattr(v, "action", None) or {}).get(
-                            "acceleration", 0.0
-                        )
-                    )
-                ) / ACCELERATION_NORMALIZER,
+                abs(float((getattr(v, "action", None) or {}).get(
+                    "acceleration", 0.0
+                ))) / ACCELERATION_NORMALIZER,
                 1.0
             )
             for v in nearby
         ])
-
+    #if 'nearby' list is empty than these features are 0
     else:
         mean_speed = 0.0
         acceleration_proxy = 0.0
 
+    #return all four features in a context vector
+    #return them as a numpy array
+    #represented as 32-bit floats because pytorch networks operate with 32-bit 
+    #floating point tensors by default, and this context vector is given to the input
+    #layer of both the actor and critic networks
     return np.asarray(
-        [
-            density,
-            oncoming_count,
-            mean_speed,
-            acceleration_proxy
-        ],
+        [density, oncoming_count, mean_speed, acceleration_proxy],
         dtype=np.float32
     )
 
+#==========================================
+#Contextual DQN HYPERPARAMETERS
+#==========================================
 
-# ==========================================
-# DQN HYPERPARAMETERS
-# ==========================================
+#Sets the random seed to make experiments reproducible
 SEED = 42
 
+#intended number of interactions with the environment
+#actual number will be 97 complete rollouts of 2048 steps each = 198,656
 TOTAL_TIMESTEPS = 200_000
 
+#discount factor
 GAMMA = 0.99
+
+#learning rate, adam optimizer uses this to adjust q network weights
 LEARNING_RATE = 0.00025
 
-# Boltzmann exploration.
+#boltzmann policy temperature, determines how randomly agent selects its actions (higher = exploration, probabilities more uniform)
 INITIAL_TAU = 2.0
+
+#min temp value allowed, temp decays overtime during DQN algorithm
 TAU_MIN = 0.05
+
+#decay rate of temp, after every outer loop in DQN tau = tau*tau_decay
 TAU_DECAY = 0.999
 
-# DQN experience collection and replay.
+#DQN experience collection and replay parameters below
+
+#number of experiences collected during each outer most iteration of DQN
+#"gather and store h experiences"
 COLLECTION_STEPS = 256
+
+#mini batch size
+#everytime a batch is sampled from ERM, select N experiences
+#these N experiences are used to calculate MSE loss
 BATCH_SIZE = 64
+
+#number of batches sampled from the ERM during each outer most iteration of DQN
+#each batch has N experiences
 REPLAY_BATCHES = 4
+
+#number of gradient updates done for each batch sample
 GRADIENT_UPDATES = 1
+
+#max # of experiences stores in ERM
+#ERM contains 100,000 most recent experiences
+#older experiences automatically removed from ERM when memory becomes full
 REPLAY_CAPACITY = 50_000
 
-# Update target network every 10,000 environment steps.
+#every 10 outer most iterations of DQN, the target network parameters are assigned to the values
+#of the current q network parameter values
+#this is done to solve the moving target problem (talked about in lecture & lab)
 TARGET_UPDATE_FREQUENCY = 10_000
 
+#the normalized value of a networks gradients must be no greater than this value
+#used for gradient clipping when updating weights
 MAX_GRAD_NORM = 1.0
 
-
-# ==========================================
-# DEVICE AND RANDOM SEEDS
-# ==========================================
+#use GPU is available, otherwise use CPU
 device = torch.device(
     "cuda" if torch.cuda.is_available() else "cpu"
 )
 
-random.seed(SEED)
-np.random.seed(SEED)
-torch.manual_seed(SEED)
+random.seed(SEED) #Sets the random seed for Python's built-in random module
+np.random.seed(SEED) #Sets the random seed for NumPy operations
+torch.manual_seed(SEED) #Sets the random seed for PyTorch operations
 
-if torch.cuda.is_available():
-    torch.cuda.manual_seed_all(SEED)
+if torch.cuda.is_available(): #Checks whether a CUDA-compatible GPU is available
+    torch.cuda.manual_seed_all(SEED) #Sets the random seed for all available CUDA GPUs
 
-torch.set_num_threads(1)
+torch.set_num_threads(1) #Limits PyTorch to one CPU thread to avoid unnecessary CPU overhead
 
 print("Using device:", device)
 
 
 # ==========================================
-# ENVIRONMENT INITIALIZATION
+# ENVIRONMENT
 # ==========================================
-env = make_environment()
+env = make_environment() #Creates and initializes the HighwayEnv environment
 
-env.action_space.seed(SEED)
+env.action_space.seed(SEED) #Sets the random seed for the environment's action space
 
-observation_shape = env.observation_space.shape
-action_dim = env.action_space.n
+observation_shape = env.observation_space.shape #Retrieves the dimensions of the observation space
+action_dim = env.action_space.n #Retrieves the total number of available discrete actions
 
 print("Observation shape:", observation_shape)
 print("Number of actions:", action_dim)
@@ -172,7 +258,7 @@ print("Context dimension:", CONTEXT_DIM)
 assert action_dim == 5, "Expected five discrete actions."
 
 observation, info = env.reset(seed=SEED)
-context = get_context(env)
+context = get_context(env) #get context vector for initial state given from resetting environment
 
 print("Initial context:", context)
 
@@ -180,60 +266,37 @@ print("Initial context:", context)
 # ==========================================
 # INITIALIZE Q-NETWORKS
 # ==========================================
-q_network = ContextQNetwork(
-    observation_shape,
-    CONTEXT_DIM,
-    action_dim
-).to(device)
+q_network = ContextQNetwork(observation_shape, CONTEXT_DIM, action_dim).to(device)
+target_network = ContextQNetwork(observation_shape, CONTEXT_DIM, action_dim).to(device)
 
-target_network = ContextQNetwork(
-    observation_shape,
-    CONTEXT_DIM,
-    action_dim
-).to(device)
+#initially both networks have the same weights (pytorch handles initializing weights
+#when networks are initialized)
+#state_dict() returns a dictionary containing the q networks weights
+#load_state_dict loads these weights from the q network to the target network (copying them over)
+target_network.load_state_dict(q_network.state_dict())
 
-# Initially, both networks have identical weights.
-target_network.load_state_dict(
-    q_network.state_dict()
-)
-
-# The target network is only used to calculate targets.
-target_network.eval()
-
+#adam optimizer
 optimizer = optim.Adam(
-    q_network.parameters(),
+    q_network.parameters(), #updates q network parameters (after loss & gradients calculated)
     lr=LEARNING_RATE
 )
 
 loss_function = nn.MSELoss()
 
-
-# ==========================================
-# EXPERIENCE REPLAY MEMORY
-# ==========================================
-# Each experience contains:
-#
-# (observation, context, action, reward,
-#  next_observation, next_context, terminated)
-#
-# The terminated flag is used to determine whether
-# the target Q-value should bootstrap from the next state.
-#
-# Truncation does not prevent bootstrapping.
-
-replay_memory = deque(
-    maxlen=REPLAY_CAPACITY
-)
+#experience replay memory (ERM)
+#stores the REPLAY_CAPACITY most recent experiences
+#experience of form: (state, action, reward, next_state, terminal)
+replay_memory = deque(maxlen=REPLAY_CAPACITY)
 
 
 # ==========================================
 # HELPER FUNCTIONS
 # ==========================================
-def to_tensor(array):
+def to_tensor(array): #Defines a helper function to convert data into PyTorch tensors
     return torch.as_tensor(
-        np.asarray(array),
-        dtype=torch.float32,
-        device=device
+        np.asarray(array), #Converts the input into a NumPy array if it isn't already one
+        dtype=torch.float32, #Converts the data into 32-bit floating-point values
+        device=device #Places the resulting tensor on the selected CPU or GPU
     )
 
 
@@ -242,66 +305,70 @@ def to_tensor(array):
 # ==========================================
 def boltzmann_policy(observation, context, tau):
 
-    observation_tensor = to_tensor(
-        observation
-    ).unsqueeze(0)
+    #convert state from numpy array to a tensor
+    #converts shape from (45,) to (1, 45) because pytorch ANN
+    #expects a batch of states, even if it is only 1 state
+    observation_tensor = to_tensor(observation).unsqueeze(0)
 
-    context_tensor = to_tensor(
-        context
-    ).unsqueeze(0)
+    #doing same for context as we do for environment, shape becomes (1, 4)
+    context_tensor = to_tensor(context).unsqueeze(0)
 
+    #just using network to select an action, no need to calculate gradients
     with torch.no_grad():
+        #pass state to q network, output initially has shape (1, 5)
+        #squeeze() removes first dimension, making shape (5,)
+        #each value is the estimated q value for action paired with given state & context
+        q_values = q_network(observation_tensor, context_tensor).squeeze(0)
 
-        q_values = q_network(
-            observation_tensor,
-            context_tensor
-        ).squeeze(0)
-
+    #convert tensor to numpy array so we can use numpy to calculate
+    #boltzmann probabilities with these q values
+    #(use cpu() because numpy() can only be called on a cpu tensor, not a cuda tensor)
     q_values = q_values.cpu().numpy()
 
-    # Divide Q-values by temperature.
+    #divide every q value by tau (as done in boltzmann equation)
     scaled_q = q_values / tau
 
-    # Numerical stability normalization.
+    #subtract every q/tau value by the largest one, so the largest
+    #scaled q value is 0, and all others are negtaive
+    #this is done as a normalization technique, so none of the scaled q 
+    #values become so large that they cause memory overflow, and this does not
+    #change the probability values this policy outputs
     scaled_q -= np.max(scaled_q)
 
+    #this stores the numerators for each boltzmann calculation
+    #(for P(x | a1) to p(x | a4) )
     probabilities = np.exp(scaled_q)
 
+    #now divide each numerator by the boltzmann denominator (which is sum of all numerators)
+    #and store in same numpy array
     probabilities /= np.sum(probabilities)
 
-    # Sample an action according to Boltzmann probabilities.
-    action = np.random.choice(
-        action_dim,
-        p=probabilities
-    )
+    #sample an action according to the boltzmann probabilities
+    action = np.random.choice(action_dim, p=probabilities)
 
     return action
 
 
 # ==========================================
-# EXPERIENCE REPLAY
+# EXPERIENCE REPLAY AND NETWORK TRAINING
 # ==========================================
+
+#perform one gradient update using the supplied batch of N experiences (samples)
+#if you look at slide 15 for DQN lecture, this is the entire "for u = 1: U do" loop
 def experience_replay(batch):
 
-    # Extract the seven components from each experience.
-    (
-        observations,
-        contexts,
-        actions,
-        rewards,
-        next_observations,
-        next_contexts,
-        terminals
-    ) = zip(*batch)
+    #each experience in batch, 7 values are extracted and stored in
+    #separate collections (all experience observations stored in observations collection, same with actions
+    #in actions collection, etc)
+    (observations, contexts, actions, rewards, next_observations, next_contexts, terminals) = zip(*batch)
 
-    # Convert observations and contexts to tensors.
-    observations = to_tensor(
-        np.asarray(observations)
-    )
+    #convert collection to numpy array, then to floating point tensor
+    #shape (batch size, 3, 3, 5) (each row is a state)
+    observations = to_tensor(np.asarray(observations))
 
-    contexts = to_tensor(
-        np.asarray(contexts)
-    )
+    #convert the sampled contexts into a tensor.
+    #shape is (batch size, 4)
+    contexts = to_tensor(np.asarray(contexts))
 
     next_observations = to_tensor(
         np.asarray(next_observations)
@@ -311,135 +378,151 @@ def experience_replay(batch):
         np.asarray(next_contexts)
     )
 
-    # Actions must be integer tensors for gather().
-    actions = torch.as_tensor(
-        actions,
-        dtype=torch.long,
-        device=device
-    ).unsqueeze(1)
+    #convert actions into a tensor of integer values.
+    #actions represent discrete action indices, so they must
+    #use torch.long rather than float32.
+    #unsqueeze(1) changes the shape from:
+    #(batch size,) to (batch size, 1)
+    #this shape is required by the gather() operation below.
+    actions = torch.as_tensor(actions, dtype=torch.long, device=device).unsqueeze(1)
 
+    #convert rewards to a floating point tensor
+    #each element is immediate reward received for each experience samples
     rewards = to_tensor(rewards)
 
+    #store terminated indicators from each experience
+    #1.0 = transition to this experience terminated properly according to environment
+    #0.0 = episode still going, did not terminate
+    #use this to 
     terminals = to_tensor(terminals)
 
-    # ======================================
-    # CURRENT Q-VALUES
-    # ======================================
-    # Calculate Q(s, context, a) for the actions
-    # actually taken in the sampled experiences.
+    #calculate current q-values using the network
+    #pass all states in batch to the q network, as well as context
+    #q network produces a tensor of the shape (batch size, 5)
+    #each row has the q values for every action paired with this state
+    #gather() gets the q-value corresponding to the action that was taken in each experience
+    current_q = q_network(observations, contexts).gather(1, actions).squeeze(1)
 
-    current_q = q_network(
-        observations,
-        contexts
-    ).gather(
-        1,
-        actions
-    ).squeeze(1)
-
-    # ======================================
-    # TARGET Q-VALUES
-    # ======================================
+    #target q-values
+    #the target for DQN is immediate reward + gamma*q_target(x', a') (taking the max over all a')
     with torch.no_grad():
 
-        # Calculate the maximum target-network Q-value
-        # for each next observation and its corresponding context.
-        next_q = target_network(
-            next_observations,
-            next_contexts
-        ).max(dim=1)[0]
+        #pass all batch_size next states and contexts to target network, which produces batch_size rows of 5 q-values
+        #for each next state, want max q-value (max(dim=1) collapses the action dimension, producing a
+        #values and indices 1D tensor (indicating the max q value, and the index (action) used to get this value))
+        #the [0] index just gives us the max q-values
+        #shape is (batch_size,)
+        next_q = target_network(next_observations, next_contexts).max(dim=1)[0]
 
-        # DQN target:
-        #
-        # reward + gamma * (1 - terminated) * max_a Q_target(s', c', a)
-        #
-        # Only true termination prevents bootstrapping.
-        # Truncated episodes still bootstrap.
+        #these are the targets (what we are comparing q network outputs to in MSE loss calculation
+        #next_q is the max_a'(Q^(pi_fi)(x', a')) part of the equation
+        #terminals = 1 if this is the end of an episode, so multiplying by (1-terminals) lets us
+        #only consider immediate reward as the target, which makes sense if this is the last experience of
+        #the episode
+        targets = (rewards + GAMMA * (1.0 - terminals) * next_q)
 
-        targets = (
-            rewards
-            + GAMMA * (1.0 - terminals) * next_q
-        )
+    #mean squared error over the samples in this batch
+    #MSELoss() calculates loss using mean by default (using the 1/N term in front of loss function
+    #in pseudocode on slide 15, multiplied by the sum afterwards)
+    #calculating one loss for the entire batch, not calculating a separate loss for each sample
+    loss = loss_function(current_q, targets)
 
-    # ======================================
-    # LOSS
-    # ======================================
-    loss = loss_function(
-        current_q,
-        targets
-    )
+    #gradient descent update
 
-    # ======================================
-    # BACKPROPAGATION
-    # ======================================
+    #pytorch accumulates gradients by default, so want to clear them before each update
     optimizer.zero_grad()
 
+    #calculate gradient of loss w.r.t. every weight in the Q network using backprop (chain rule)
+    #every weight in q network has a .grad attribute, which is where these gradient values are stored
     loss.backward()
 
-    nn.utils.clip_grad_norm_(
-        q_network.parameters(),
-        MAX_GRAD_NORM
-    )
+    #we did not learn this in lecture or in lab, I am using gradient clipping
+    #to try and improve my results
+    #when calculating gradients during backprop, all gradients are then combined and treated
+    #as one large vector, then L2 norm is used to calculate the normalized value of these gradients
+    #this value is changed to 1 if it is greater than 1. PyTorch then scales down all gradient values
+    #in the case that this normalized value is greater than 1, using the difference between 1 and the
+    #original size of this noralized value. The goal is to help keep gradient updates smaller, producing
+    #less variance and hopefully more stable network updates to make training smoother
+    nn.utils.clip_grad_norm_(q_network.parameters(), MAX_GRAD_NORM)
 
+    #using Adam optimizer, not following lecture slides here, doing this
+    #to get better results than vanilla algorithm. Adam optimizer uses gradients + more to update
+    #q network weights
     optimizer.step()
 
+    #return MSE loss as a python float, not a pytorch tensor (this is what item() does)
+    #return and analyze loss overtime to see how training is progressing
     return loss.item()
 
 
 # ==========================================
 # INITIALIZE TRAINING STATISTICS
 # ==========================================
-global_step = 0
-episode_count = 0
+global_step = 0 #Tracks the total number of environment interactions
+episode_count = 0 #Tracks the total number of completed episodes
 
 tau = INITIAL_TAU
 
 # Current episode statistics.
-episode_reward = 0.0
-episode_length = 0
+episode_reward = 0.0 #Accumulates the total reward earned in the current episode
+episode_length = 0 #Counts the number of steps taken in the current episode
+episode_speed_sum = 0.0 #Accumulates the vehicle's speed across the current episode
+episode_speed_steps = 0 #Counts the number of speed measurements in the current episode
 
-episode_speed_sum = 0.0
-episode_speed_steps = 0
+episode_collision_warning_steps = 0 #number of steps where a collision was predicted within 2 seconds
 
-episode_collision_warning_steps = 0
+#number of steps where a margin 0.5 warning was present within 2 seconds 
+#(ttc bin value is 0.5, indicating vehicle is predicted to come close to a collison, but will not crash)
 episode_margin_warning_steps = 0
+
+#Counts how many steps contain either type of warning
+#Each timestep is counted only once, even if both warnings occur
 episode_any_warning_steps = 0
 
 # Completed episode statistics.
-episode_rewards = []
-episode_lengths = []
-episode_speeds = []
-episode_collisions = []
+episode_rewards = [] #Stores the total reward from every completed episode
+episode_lengths = [] #Stores the length of every completed episode
+episode_speeds = [] #Stores the average driving speed for every completed episode
+episode_collisions = [] #Stores whether a collision occurred in each episode (1 = collision, 0 = no collision)
 
-episode_collision_warnings = []
-episode_margin_warnings = []
-episode_near_collision_warnings = []
+episode_collision_warnings = [] #Stores the collision warning frequency for each completed episode
+episode_margin_warnings = [] #Stores the collision-margin warning frequency for each completed episode
+episode_near_collision_warnings = [] #Stores the combined frequency of collision and margin warnings for each completed episode
 
-total_terminated = 0
-total_truncated = 0
+total_terminated = 0 #Counts episodes that ended because the environment reached a terminal state
+total_truncated = 0 #Counts episodes that ended because of a time limit or another truncation condition
 
 # Store DQN-specific training statistics.
-q_losses = []
-temperature_history = []
+q_losses = [] #store the Q-network loss values calculated during replay.
+temperature_history = [] #store the Boltzmann temperature throughout training.
 
+#Creates a directory called "models" to store trained model checkpoints
+#exist_ok=True prevents an error if the directory already exists
 os.makedirs("models", exist_ok=True)
 
 
 # ==========================================
 # DQN TRAINING LOOP
 # ==========================================
-num_updates = math.ceil(
-    TOTAL_TIMESTEPS / COLLECTION_STEPS
-)
+
+#each outer iteration collects a group of new environment
+#experiences and then performs experience-replay updates.
+#math.ceil() ensures that the final collection iteration is
+#performed even if TOTAL_TIMESTEPS is not evenly divisible
+#by COLLECTION_STEPS.
+num_updates = math.ceil(TOTAL_TIMESTEPS / COLLECTION_STEPS)
 
 for update in range(1, num_updates + 1):
 
     # ======================================
     # COLLECT EXPERIENCES
     # ======================================
-    steps_this_iteration = min(
-        COLLECTION_STEPS,
-        TOTAL_TIMESTEPS - global_step
-    )
+
+    #collect up to COLLECTION_STEP experiences from ERM
+    #the min() ensures that the total number of environment
+    #interactions does not exceed TOTAL_TIMESTEPS.
+    steps_this_iteration = min(COLLECTION_STEPS, TOTAL_TIMESTEPS - global_step)
 
     previous_global_step = global_step
 
@@ -447,171 +530,127 @@ for update in range(1, num_updates + 1):
 
         global_step += 1
 
-        # ==================================
-        # SELECT ACTION
-        # ==================================
-        action = boltzmann_policy(
-            observation,
-            context,
-            tau
-        )
+        #select an action using the current observation,
+        #current context, and Boltzmann temperature.
+        action = boltzmann_policy(observation, context, tau)
 
-        # ==================================
-        # EXECUTE ACTION
-        # ==================================
-        (
-            next_observation,
-            reward,
-            terminated,
-            truncated,
-            info
-        ) = env.step(action)
+        #interact with environment
+        (next_observation, reward, terminated, truncated, info) = env.step(action)
 
         done = terminated or truncated
 
         vehicle = env.unwrapped.vehicle
 
-        # Calculate context corresponding to the next observation.
+        #calculate context corresponding to the next observation.
         next_context = get_context(env)
 
-        # ==================================
-        # STORE EXPERIENCE
-        # ==================================
-        replay_memory.append(
-            (
-                observation.copy(),
-                context.copy(),
-                action,
-                float(reward),
-                next_observation.copy(),
-                next_context.copy(),
-                float(terminated)
-            )
-        )
+        #store experience in ERM
+        replay_memory.append((observation.copy(), context.copy(), action, float(reward), next_observation.copy(), next_context.copy(), float(terminated)))
 
-        # ==================================
-        # TRACK SPEED
-        # ==================================
+        #keep track of accumulative vehicle speed
         episode_speed_sum += vehicle.speed
         episode_speed_steps += 1
 
         # ==================================
         # DETECT TTC WARNINGS
         # ==================================
-        # Row 1 is the actual current ego-speed row.
-        # Column 1 is the current lane.
-
+        #row 1 represents the actual current ego speed.
         current_speed_ttc = next_observation[1]
+
+        #column 1 represents the current lane.
+        #the observation is recentered after each action.
         current_lane_ttc = current_speed_ttc[1]
 
-        # Inspect the first two TTC time bins.
-        collision_warning = np.any(
-            current_lane_ttc[:2] == 1.0
-        )
+        #inspect the first two TTC time bins (first 0-2 seconds).
+        #np.any() returns a boolean
+        collision_warning = np.any(current_lane_ttc[:2] == 1.0)
 
-        margin_warning = np.any(
-            current_lane_ttc[:2] == 0.5
-        )
+        #do the same for margin warnings (0.5 predictions, predicting collision almost happens)
+        margin_warning = np.any(current_lane_ttc[:2] == 0.5)
 
         # ==================================
-        # TRACK WARNING FREQUENCIES
+        # TRACK SAFETY WARNING FREQUENCIES
         # ==================================
-        if collision_warning:
-            episode_collision_warning_steps += 1
+        if collision_warning: #Checks whether a collision warning occurred during this timestep
+            episode_collision_warning_steps += 1 #Increments the collision warning counter for the current episode
 
-        if margin_warning:
-            episode_margin_warning_steps += 1
+        if margin_warning: #Checks whether a collision-margin warning occurred during this timestep
+            episode_margin_warning_steps += 1 #Increments the margin warning counter for the current episode
 
-        # Count each timestep only once for the combined metric.
+        #count a timestep only once, even if both
+        #types of warning occur simultaneously.
         if collision_warning or margin_warning:
             episode_any_warning_steps += 1
 
         # ==================================
         # TRACK REWARD AND EPISODE LENGTH
         # ==================================
-        episode_reward += reward
-        episode_length += 1
+        episode_reward += reward #Adds the reward received during this timestep to the episode's total reward
+        episode_length += 1 #Increments the number of steps taken during the current episode
 
         # ==================================
         # EPISODE TERMINATION
         # ==================================
-        if done:
+        if done: #Checks whether the current episode has finished
+            episode_count += 1 #Increments the total number of completed episodes
 
-            episode_count += 1
+            #Track termination types
+            if terminated: #Checks whether the episode ended because of a true terminal condition
+                total_terminated += 1 #Increments the true termination counter
+            elif truncated: #Checks whether the episode ended because of a truncation condition
+                total_truncated += 1 #Increments the truncation counter
 
-            if terminated:
-                total_terminated += 1
+            #Store episode reward and length.
+            episode_rewards.append(episode_reward) #Saves the total reward accumulated during the episode
+            episode_lengths.append(episode_length) #Saves the total number of steps taken during the episode
 
-            elif truncated:
-                total_truncated += 1
+            #Average speed during the episode.
+            #Calculates the average driving speed during the episode
+            average_episode_speed = (episode_speed_sum / max(episode_speed_steps, 1))
 
-            # Store episode reward and length.
-            episode_rewards.append(episode_reward)
-            episode_lengths.append(episode_length)
+            #Saves the calculated average driving speed
+            episode_speeds.append(average_episode_speed)
 
-            # Average speed during the episode.
-            average_episode_speed = (
-                episode_speed_sum
-                / max(episode_speed_steps, 1)
-            )
+            #Saves whether the vehicle crashed during the episode
+            #True becomes 1, while False becomes 0
+            episode_collisions.append(int(vehicle.crashed))
 
-            episode_speeds.append(
-                average_episode_speed
-            )
+            #Calculates the proportion of episode timesteps containing collision warnings
+            #Divides collision warning steps by total episode length
+            collision_warning_rate = (episode_collision_warning_steps / max(episode_length, 1))
 
-            # Whether the ego vehicle crashed.
-            episode_collisions.append(
-                int(vehicle.crashed)
-            )
+            #Calculates the proportion of episode timesteps containing margin warnings
+            margin_warning_rate = (episode_margin_warning_steps / max(episode_length, 1))
 
-            # Warning frequencies.
-            collision_warning_rate = (
-                episode_collision_warning_steps
-                / max(episode_length, 1)
-            )
+            #Calculates the proportion of episode timesteps containing either type of warning
+            near_collision_rate = (episode_any_warning_steps / max(episode_length, 1))
 
-            margin_warning_rate = (
-                episode_margin_warning_steps
-                / max(episode_length, 1)
-            )
+            #Saves the collision warning frequency for this episode
+            episode_collision_warnings.append(collision_warning_rate)
 
-            near_collision_rate = (
-                episode_any_warning_steps
-                / max(episode_length, 1)
-            )
+            #Saves the margin warning frequency for this episode
+            episode_margin_warnings.append(margin_warning_rate)
 
-            episode_collision_warnings.append(
-                collision_warning_rate
-            )
-
-            episode_margin_warnings.append(
-                margin_warning_rate
-            )
-
-            episode_near_collision_warnings.append(
-                near_collision_rate
-            )
+            #Saves the combined near-collision warning frequency for this episode
+            episode_near_collision_warnings.append(near_collision_rate)
 
             # ==================================
             # RESET EPISODE STATISTICS
             # ==================================
-            episode_reward = 0.0
-            episode_length = 0
+            episode_reward = 0.0 #Resets the accumulated episode reward
+            episode_length = 0 #Resets the episode length counter
+            episode_speed_sum = 0.0 #Resets the accumulated vehicle speed
+            episode_speed_steps = 0 #Resets the number of speed measurements
+            episode_collision_warning_steps = 0 #Resets the collision warning counter
+            episode_margin_warning_steps = 0 #Resets the margin warning counter
+            episode_any_warning_steps = 0 #Resets the combined warning counter
 
-            episode_speed_sum = 0.0
-            episode_speed_steps = 0
-
-            episode_collision_warning_steps = 0
-            episode_margin_warning_steps = 0
-            episode_any_warning_steps = 0
-
-            # Reset the environment and obtain a new context.
+            #Reset the environment and obtain a new context.
             observation, info = env.reset()
             context = get_context(env)
 
         else:
-
-            # Continue using the next observation and context.
+            #Continue using the next observation and context.
             observation = next_observation
             context = next_context
 
@@ -620,32 +659,24 @@ for update in range(1, num_updates + 1):
     # ======================================
     iteration_losses = []
 
-    # Wait until enough experiences are available.
+    #Wait until enough experiences are available.
     if len(replay_memory) >= BATCH_SIZE:
 
-        # Sample B batches from replay memory.
+        #Sample B batches from replay memory.
         for b in range(REPLAY_BATCHES):
+            #uniformly sample one batch of N experiences
+            #sampling without replacement
+            batch = random.sample(replay_memory, BATCH_SIZE)
 
-            batch = random.sample(
-                replay_memory,
-                BATCH_SIZE
-            )
-
-            # Perform U gradient updates using this batch.
+            #perform U gradient updates using this batch sampled from ERM
+            #experience_replay() calculates targets, loss, and updates q network weights
             for u in range(GRADIENT_UPDATES):
-
                 loss = experience_replay(batch)
-
                 iteration_losses.append(loss)
                 q_losses.append(loss)
 
-    # ======================================
-    # DECAY BOLTZMANN TEMPERATURE
-    # ======================================
-    tau = max(
-        TAU_MIN,
-        tau * TAU_DECAY
-    )
+    #decaying tau (i.e., boltzmann temperature value)
+    tau = max(TAU_MIN, tau * TAU_DECAY)
 
     temperature_history.append(tau)
 
@@ -655,44 +686,42 @@ for update in range(1, num_updates + 1):
     # Update when a target-update boundary has been crossed.
     # This also handles collection intervals that cross a boundary.
 
-    if (
-        global_step // TARGET_UPDATE_FREQUENCY
-        >
-        previous_global_step // TARGET_UPDATE_FREQUENCY
-    ):
+    #update target network every TARGET_UPDATE_FREQUENCY outer iterations
+    if (global_step // TARGET_UPDATE_FREQUENCY > previous_global_step // TARGET_UPDATE_FREQUENCY):
 
-        target_network.load_state_dict(
-            q_network.state_dict()
-        )
-
-        print(
-            f"Target network updated at timestep {global_step}."
-        )
+        #this copies the weights of the q network over to the target network
+        #solves the moving target problem, since target only "moves" every target_update_frequency iterations
+        #state_dict() gets all q weight values, and load_state_dict() assigns the target network
+        #weights these values (works because both networks have same architecture)
+        target_network.load_state_dict(q_network.state_dict())
+        print(f"Target network updated at timestep {global_step}.")
 
     # ======================================
     # SAVE MODEL CHECKPOINTS
     # ======================================
     if update % 10 == 0:
 
-        checkpoint_path = (
-            f"models/context_dqn_checkpoint_{update}.pth"
-        )
+        #Creates a filename containing the current update number
+        checkpoint_path = (f"models/context_dqn_checkpoint_{update}.pth")
 
         torch.save(
             {
-                "q_network_state_dict": q_network.state_dict(),
-                "target_network_state_dict": target_network.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
+                "q_network_state_dict": q_network.state_dict(), # Online network parameters.
+                "target_network_state_dict": target_network.state_dict(), # Target network parameters.
+                "optimizer_state_dict": optimizer.state_dict(), # Optimizer state, including Adam's internal optimization information.
 
+                # Network and context configuration.
                 "observation_shape": observation_shape,
                 "action_dim": action_dim,
                 "context_dim": CONTEXT_DIM,
 
+                # Context normalization constants.
                 "context_radius": CONTEXT_RADIUS,
                 "max_context_vehicles": MAX_CONTEXT_VEHICLES,
                 "speed_normalizer": SPEED_NORMALIZER,
                 "acceleration_normalizer": ACCELERATION_NORMALIZER,
 
+                # Training progress and hyperparameters.
                 "seed": SEED,
                 "update": update,
                 "global_step": global_step,
@@ -701,57 +730,48 @@ for update in range(1, num_updates + 1):
             checkpoint_path
         )
 
-        print(
-            f"Checkpoint saved: {checkpoint_path}"
-        )
+        print(f"Checkpoint saved: {checkpoint_path}")
 
     # ======================================
     # TRAINING PROGRESS
     # ======================================
-    if len(episode_rewards) > 0:
+    if len(episode_rewards) > 0: #Checks whether at least one episode has been completed
 
-        recent_rewards = episode_rewards[-100:]
-        recent_lengths = episode_lengths[-100:]
-        recent_speeds = episode_speeds[-100:]
-        recent_collisions = episode_collisions[-100:]
+        #Last 100 completed episodes
+        recent_rewards = episode_rewards[-100:] #Retrieves the rewards from the most recent 100 completed episodes
+        
+        recent_lengths = episode_lengths[-100:] #Retrieves the lengths of the most recent 100 episodes
+        
+        recent_speeds = episode_speeds[-100:] #Retrieves the average driving speeds from the most recent 100 episodes
+        
+        recent_collisions = episode_collisions[-100:] #Retrieves collision results from the most recent 100 episodes
 
-        recent_collision_warnings = (
-            episode_collision_warnings[-100:]
-        )
+        recent_collision_warnings = (episode_collision_warnings[-100:]) #Retrieves collision warning rates from the most recent 100 episodes
 
-        recent_margin_warnings = (
-            episode_margin_warnings[-100:]
-        )
+        recent_margin_warnings = (episode_margin_warnings[-100:]) #Retrieves collision-margin warning rates from the most recent 100 episodes
 
-        recent_near_collisions = (
-            episode_near_collision_warnings[-100:]
-        )
+        recent_near_collisions = (episode_near_collision_warnings[-100:]) #Retrieves combined near-collision warning rates from the most recent 100 episodes
 
-        mean_reward = np.mean(recent_rewards)
-        mean_length = np.mean(recent_lengths)
-        mean_speed = np.mean(recent_speeds)
+        mean_reward = np.mean(recent_rewards) #Calculates the average total reward across the recent episodes
+        
+        mean_length = np.mean(recent_lengths) #Calculates the average episode length
+        
+        mean_speed = np.mean(recent_speeds) #Calculates the average driving speed across the recent episodes
 
-        collision_rate = (
-            np.mean(recent_collisions) * 100
-        )
+        #Calculates the percentage of episodes that ended with a collision
+        #Each episode contributes either 1 (collision) or 0 (no collision)
+        collision_rate = (np.mean(recent_collisions) * 100)
 
-        collision_warning_rate = (
-            np.mean(recent_collision_warnings) * 100
-        )
+        collision_warning_rate = (np.mean(recent_collision_warnings) * 100) #Calculates the average percentage of timesteps containing collision warnings
 
-        margin_warning_rate = (
-            np.mean(recent_margin_warnings) * 100
-        )
+        margin_warning_rate = (np.mean(recent_margin_warnings) * 100) #Calculates the average percentage of timesteps containing margin warnings
 
-        near_collision_rate = (
-            np.mean(recent_near_collisions) * 100
-        )
+        near_collision_rate = (np.mean(recent_near_collisions) * 100) #Calculates the average percentage of timesteps containing either type of warning
 
-        mean_q_loss = (
-            np.mean(iteration_losses)
-            if iteration_losses
-            else float("nan")
-        )
+        #Average the Q-loss over all gradient iterations in this training step.
+        #If no iterations were recorded (e.g., the loop ran zero times), fall back
+        #to NaN instead of calling np.mean([])
+        mean_q_loss = (np.mean(iteration_losses) if iteration_losses else float("nan"))
 
         print("\n" + "=" * 55)
         print(f"Update: {update}/{num_updates}")
