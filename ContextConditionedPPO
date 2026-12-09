@@ -1,43 +1,140 @@
+import torch.optim as optim
+import os
+import math
+import random
+
+"""
+The context describes additional characteristics of the environment
+that are not explicitly provided by the observation given to the actor critic networks.
+
+The context given to the actor critic network contains these four values:
+
+1. Nearby vehicle density
+2. Number of nearby oncoming vehicles
+3. Average speed of nearby vehicles
+4. Average magnitude of nearby vehicle's commanded acceleration
+
+These values are calculated using what we are already given from the environment
+"""
+
+#only consider calculating context metrics for nearby vehicles if they are within
+#100 meters of the vehicle being trained
 CONTEXT_RADIUS = 100.0
+
+#this is used to normalize the number of nearby vehicles
+#(ex. 5 nearby vehicles produces a density value of 5/10 = 0.5)
 MAX_CONTEXT_VEHICLES = 10.0
+
+#this is used to normalize vehicle speeds
+#(ex. a speed of 20 m/s produces a normalized value of 0.5)
 SPEED_NORMALIZER = 40.0
+
+#used to normalize the vehicles "commanded acceleration"
+#(i.e., the acceleration value the vehicle is currently being told to apply, 
+#this value varies depending on which action the vehicle takes ("slower", "faster", etc))
 ACCELERATION_NORMALIZER = 6.0
+
+#context vector is size 4 (4 context features are passed to actor and critic networks)
 CONTEXT_DIM = 4
 
+"""
+This function builds and returns the context vector that is passed to the actor and critic
+as additional information. This context vector describes the vehicles current and local trafic
+situation
+"""
 def get_context(env):
-    """Return [density, oncoming count, mean speed, acceleration proxy]."""
+
+    #unwrap the environment and the internal vehicle data
     base_env = env.unwrapped
+
+    #the "ego vehicle" is the vehicle our agent controls
     ego = base_env.vehicle
+
+    #calculating the direction the vehicle is facing
+    #a heading is an angle in radians, converting this to a 2D direction vector
+    #makes it possible to compare the direction of other vehicles to our vehicle
+    #cos(heading) gives the x-direction component
+    #sin(heading) gives the y-direction component
     ego_direction = np.array(
         [np.cos(ego.heading), np.sin(ego.heading)], dtype=np.float32
     )
 
+    #all other vehicles that are within 100 meters of our vehicle are added to this list
     nearby = []
+
+    #all other vehicles that are within 100 meters of our vehicle and are
+    #driving in the opposite direction of our vehicle are added to this list
     oncoming = []
 
+    #iterate thorugh every vehicle that is on the road
     for other in base_env.road.vehicles:
+
+        #don't include out own vehicles information in the context vector
         if other is ego:
             continue
 
+        #calculate the euclidean distance between our vehicle and the other
+        #vehicle currently being analyzed
+        #.position gives each vehicles x and y coordinates
         distance = float(np.linalg.norm(other.position - ego.position))
+
+        #ignore vehicles that are not within 100 meters of our vehicle
         if distance > CONTEXT_RADIUS:
             continue
 
+        #add vehciles within 100 meters of our vehicle to this list
         nearby.append(other)
+
+        #obtain the velocity vector of the other vehicle
         velocity = np.asarray(other.velocity, dtype=np.float32)
+
+        #the dot product of these two matrices compares the direction of the other
+        #vehicles velocity with our vehicles direction
+        #a negative dot product indicates that the other vehicle is travelling in the opposite direction
+        #this is used to identify oncoming vehicles within 100 meters, and these are added to the 'omcoming' list
         if float(np.dot(velocity, ego_direction)) < 0.0:
             oncoming.append(other)
 
+    """
+    First context feature: nearby vehicle density
+    This is calculated by dividing the number of nearby vehicles by our normalization constant (which is 10)
+    use min() to ensure this value is never greater than 1
+    """
     density = min(len(nearby) / MAX_CONTEXT_VEHICLES, 1.0)
+
+    """
+    Second context feature: Nearby oncoming vehicle count
+    This gives the actor and critic info about how many nearby vehicles
+    are travelling against the ego vehicles direction
+    (these values are also normalized between 0 and 1)
+    """
     oncoming_count = min(len(oncoming) / MAX_CONTEXT_VEHICLES, 1.0)
 
+    #Third and fourth context features: average speed & average magnitude of commanded acceleration
+    #(commanded acceleration = the acceleration the vehicle is supposed to be going, which may be
+    #different than the vehicles actual velocity)
     if nearby:
+
+        #calculate the average speed of all nearby vehicles
+        #this value is clipped to ensure the normalized value is between 0 and 1
         mean_speed = np.clip(
             np.mean([float(v.speed) for v in nearby]) / SPEED_NORMALIZER,
             0.0, 1.0
         )
-        # Proxy only: mean magnitude of current commanded acceleration.
-        # It indicates speed-changing activity, not latent driver intent.
+        """
+        Calculate an acceleration proxy for nearby vehicles.
+        In this environment, a vehicle's action may contain an
+        "acceleration" command. getattr() safely retrieves the
+        action attribute if it exists.
+        If the vehicle has no action attribute, None is returned.
+        The "or {}" expression then provides an empty dictionary.
+        Finally, get("acceleration", 0.0) retrieves the commanded
+        acceleration, using 0.0 if the key does not exist.
+        abs() means that both positive and negative acceleration
+        commands contribute to the magnitude.
+        This is a proxy based on commanded acceleration. It is
+        not a direct measurement of actual physical acceleration.
+        """
         acceleration_proxy = np.mean([
             min(
                 abs(float((getattr(v, "action", None) or {}).get(
@@ -47,60 +144,70 @@ def get_context(env):
             )
             for v in nearby
         ])
+    #if 'nearby' list is empty than these features are 0
     else:
         mean_speed = 0.0
         acceleration_proxy = 0.0
 
+    #return all four features in a context vector
+    #return them as a numpy array
+    #represented as 32-bit floats because pytorch networks operate with 32-bit 
+    #floating point tensors by default, and this context vector is given to the input
+    #layer of both the actor and critic networks
     return np.asarray(
         [density, oncoming_count, mean_speed, acceleration_proxy],
         dtype=np.float32
     )
 
 # ==========================================
-# PPO HYPERPARAMETERS (exact same as baseline for now)
+# PPO HYPERPARAMETERS
 # ==========================================
-SEED = 42
-TOTAL_TIMESTEPS = 200_000
-ROLLOUT_STEPS = 2048
-BATCH_SIZE = 256
-UPDATE_EPOCHS = 10
-GAMMA = 0.99
-GAE_LAMBDA = 0.95
-CLIP_EPSILON = 0.2
-ACTOR_CRITIC_LR = 3e-4
-ENTROPY_COEF = 0.01
-VALUE_COEF = 0.25
-MAX_GRAD_NORM = 1.0
+SEED = 42 #Sets the random seed to make experiments reproducible
+TOTAL_TIMESTEPS = 200_000 #Total number of environment interactions during training
+ROLLOUT_STEPS = 2048 #Number of environment steps collected before each PPO update
+BATCH_SIZE = 256 #Number of samples used in each mini-batch during optimization
+UPDATE_EPOCHS = 10 #Number of times PPO trains on the collected rollout data
+GAMMA = 0.99 #Discount factor that determines the importance of future rewards
+GAE_LAMBDA = 0.95 #Controls the bias-variance tradeoff when estimating advantages using GAE
+CLIP_EPSILON = 0.2 #PPO clipping parameter that limits how much the policy can change
+ACTOR_CRITIC_LR = 3e-4 #Learning rate used by the Adam optimizer to update network parameters
+ENTROPY_COEF = 0.01 #Controls the strength of entropy regularization to encourage exploration
+VALUE_COEF = 0.25 #Controls how much the value function loss contributes to the total loss
+MAX_GRAD_NORM = 1.0 #Maximum gradient norm used to prevent excessively large gradient updates
 
 # ==========================================
 # DEVICE AND RANDOM SEEDS
 # ==========================================
+#Uses the GPU if CUDA is available; otherwise, uses the CPU
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-random.seed(SEED)
-np.random.seed(SEED)
-torch.manual_seed(SEED)
 
-if torch.cuda.is_available():
-    torch.cuda.manual_seed_all(SEED)
+random.seed(SEED) #Sets the random seed for Python's built-in random module
+np.random.seed(SEED) #Sets the random seed for NumPy operations
+torch.manual_seed(SEED) #Sets the random seed for PyTorch operations
 
-torch.set_num_threads(1)
-print("Using device:", device)
+if torch.cuda.is_available(): #Checks whether a CUDA-compatible GPU is available
+    torch.cuda.manual_seed_all(SEED) #Sets the random seed for all available CUDA GPUs
+
+torch.set_num_threads(1) #Limits PyTorch to one CPU thread to avoid unnecessary CPU overhead
+
+print("Using device:", device) #Displays whether training is running on the CPU or GPU
 
 
 # ==========================================
 # ENVIRONMENT
 # ==========================================
-env = make_environment()
-env.action_space.seed(SEED)
+env = make_environment() #Creates and initializes the HighwayEnv environment
+env.action_space.seed(SEED) #Sets the random seed for the environment's action space
 
-observation_shape = env.observation_space.shape
-action_dim = env.action_space.n
+observation_shape = env.observation_space.shape #Retrieves the dimensions of the observation space
+action_dim = env.action_space.n #Retrieves the total number of available discrete actions
 
 print("Observation shape:", observation_shape)
 print("Number of actions:", action_dim)
 print("Context dimension:", CONTEXT_DIM)
-assert action_dim == 5, "Expected five discrete actions."
+assert action_dim == 5, "Expected five discrete actions." #Ensures the environment has exactly five discrete actions
 
+#reset environment, get context for initial state of this environment
 observation, info = env.reset(seed=SEED)
 context = get_context(env)
 print("Initial context:", context)
@@ -109,266 +216,375 @@ print("Initial context:", context)
 # ==========================================
 # CONTEXT-CONDITIONED ACTOR-CRITIC NETWORK
 # ==========================================
+
+#create the ContextActorCritic neural network.
+#pass in: observation_shape: (3, 3, 5).
+#action_dim: 5.
+#CONTEXT_DIM: 4.
+#the constructor uses these values to create separate actor
+#and critic networks that both receive 49 input features.
+#.to(device) moves all network parameters to the selected
+#CPU or GPU device.
 agent = ContextActorCritic(
     observation_shape, action_dim, CONTEXT_DIM
 ).to(device)
 
+#Gives the optimizer all trainable parameters in the network
+#Sets the learning rate used when updating those parameters
 optimizer = optim.Adam(agent.parameters(), lr=ACTOR_CRITIC_LR)
 
 
 # ==========================================
 # HELPER FUNCTION
 # ==========================================
-def to_tensor(array):
+def to_tensor(array): #Defines a helper function to convert data into PyTorch tensors
     return torch.as_tensor(
-        np.asarray(array), dtype=torch.float32, device=device
+        np.asarray(array), #Converts the input into a NumPy array if it isn't already one
+        dtype=torch.float32, #Converts the data into 32-bit floating-point values
+        device=device #Places the resulting tensor on the selected CPU or GPU
     )
 
 
 # ==========================================
 # INITIALIZE ENVIRONMENT AND STATISTICS
 # ==========================================
-global_step = 0
-episode_count = 0
+global_step = 0 #Tracks the total number of environment interactions
+episode_count = 0 #Tracks the total number of completed episodes
 
-episode_reward = 0.0
-episode_length = 0
-episode_speed_sum = 0.0
-episode_speed_steps = 0
-episode_collision_warning_steps = 0
-episode_margin_warning_steps = 0
+episode_reward = 0.0 #Accumulates the total reward earned in the current episode
+episode_length = 0 #Counts the number of steps taken in the current episode
+episode_speed_sum = 0.0 #Accumulates the vehicle's speed across the current episode
+episode_speed_steps = 0 #Counts the number of speed measurements in the current episode
+episode_collision_warning_steps = 0 #Counts how many steps contain a collision warning during the current episode
+episode_margin_warning_steps = 0 #Counts how many steps contain a collision-margin warning during the current episode
+
+#Counts how many steps contain either type of warning
+#Each timestep is counted only once, even if both warnings occur
 episode_any_warning_steps = 0
+episode_rewards = [] #Stores the total reward from every completed episode
+episode_lengths = [] #Stores the length of every completed episode
+episode_speeds = [] #Stores the average driving speed for every completed episode
+episode_collisions = [] #Stores whether a collision occurred in each episode (1 = collision, 0 = no collision)
+episode_collision_warnings = [] #Stores the collision warning frequency for each completed episode
+episode_margin_warnings = [] #Stores the collision-margin warning frequency for each completed episode
+episode_near_collision_warnings = [] #Stores the combined frequency of collision and margin warnings for each completed episode
 
-episode_rewards = []
-episode_lengths = []
-episode_speeds = []
-episode_collisions = []
-episode_collision_warnings = []
-episode_margin_warnings = []
-episode_near_collision_warnings = []
+total_terminated = 0 #Counts episodes that ended because the environment reached a terminal state
+total_truncated = 0 #Counts episodes that ended because of a time limit or another truncation condition
 
-total_terminated = 0
-total_truncated = 0
-
+#Creates a directory called "models" to store trained model checkpoints
+#exist_ok=True prevents an error if the directory already exists
 os.makedirs("models", exist_ok=True)
 
 # ==========================================
 # PPO TRAINING LOOP
 # ==========================================
+
+#Calculates how many PPO updates are required to reach the total training timestep target
+#math.ceil rounds up to ensure the entire requested number of timesteps is collected
 num_updates = math.ceil(TOTAL_TIMESTEPS / ROLLOUT_STEPS)
 
-for update in range(1, num_updates + 1):
+for update in range(1, num_updates + 1): #Iterates through each PPO training update
+     #Each update consists of collecting experience and optimizing the policy
+    
     # ======================================
     # COLLECT ROLLOUT
     # ======================================
-    observations = []
-    contexts = []
-    actions = []
-    log_probs = []
-    rewards = []
-    values = []
-    next_values = []
-    done_flags = []
+    observations = [] #Stores the observations encountered during the rollout
+    contexts = [] #Stores the context vectors corresponding to those observations
+    actions = [] #Stores the actions selected by the current policy
+    log_probs = [] #Stores the log probabilities of the selected actions
+    rewards = [] #Stores the rewards received after each action
+    values = [] #Stores the critic's estimated value of each current state
+    next_values = [] #Stores the critic's estimated value of each next state
+    done_flags = [] #Stores whether each transition ended an episode
 
-    for step in range(ROLLOUT_STEPS):
-        global_step += 1
+    for step in range(ROLLOUT_STEPS): #Collects the specified number of environment interactions before updating PPO
+        global_step += 1 #Increments the total environment interaction counter
 
-        obs_tensor = to_tensor(observation).unsqueeze(0)
-        context_tensor = to_tensor(context).unsqueeze(0)
+        obs_tensor = to_tensor(observation).unsqueeze(0) #Converts the current observation into a PyTorch tensor
+        context_tensor = to_tensor(context).unsqueeze(0) #unsqueeze(0) adds a batch dimension because the network expects batched inputs
 
-        with torch.no_grad():
+        with torch.no_grad(): #Disables gradient calculations because we are only selecting an action
+            #No network training occurs during this part
+
+            #Passes the observation through the Actor-Critic network
+            #action: The action sampled from the actor's probability distribution
+            #log_prob: The log probability of the selected action
+            #entropy: Measures the uncertainty of the actor's action distribution
+            #value: The critic's estimate of the current state's value
             action, log_prob, entropy, value = (
                 agent.get_action_and_value(obs_tensor, context_tensor)
             )
 
-        action = int(action.item())
+        action = int(action.item()) #Converts the selected action from a PyTorch tensor into a regular Python integer
+
+        #Converts the selected action's log probability into a Python floating-point number
+        #This is saved so we can compare the old and updated policies
         old_log_prob = float(log_prob.item())
-        current_value = float(value.item())
+        
+        current_value = float(value.item())  #Extracts the critic's estimated value of the current observation as a Python float
 
         # ======================================
         # EXECUTE ACTION
         # ======================================
+
+        #Executes the selected action in the environment
+        #next_observation: The new state after taking the action
+        #reward: The reward received from the environment
+        #terminated: Whether the episode reached a terminal state
+        #truncated: Whether the episode ended due to a time limit or another external condition
+        #info: Additional environment information
         next_observation, reward, terminated, truncated, info = env.step(action)
-        done = terminated or truncated
+        done = terminated or truncated #Determines whether the episode has ended for either reason
+
+        #Accesses the underlying HighwayEnv vehicle object
+        #This allows us to retrieve vehicle information such as speed and collision status
         vehicle = env.unwrapped.vehicle
 
-        # Context corresponding to the next state, for value bootstrapping.
+        #context corresponding to the next state, used when bootstrapping.
         next_context = get_context(env)
 
         # ======================================
         # TRACK SPEED
         # ======================================
-        episode_speed_sum += vehicle.speed
-        episode_speed_steps += 1
+        episode_speed_sum += vehicle.speed #Adds the vehicle's current speed to the accumulated speed for this episode
+        episode_speed_steps += 1 #Counts this step as another speed measurement
 
         # ======================================
         # DETECT TTC WARNINGS
         # ======================================
-        # Row 1 is the actual current ego-speed row; column 1 is current lane.
+        
+        #Row 1 represents the actual current speed of our vehicle (the vehicle the agent controls)
+        #Extracts the TTC (Time-to-Collision) information associated with the current ego speed
+        #The observation contains information about possible collisions at different time horizons
         current_speed_ttc = next_observation[1]
+
+        #Column 1 represents the current lane
+        #Extracts TTC information for the current lane
+        #The observation is recentered after each action, so the current lane is represented by column 1
         current_lane_ttc = current_speed_ttc[1]
 
-        # Inspect the first two TTC time bins, preserving baseline metrics.
+        #Inspect the first two TTC time bins.
+        #Checks whether either of the first two TTC bins contains a value of 1.0
+        #In this implementation, 1.0 represents a collision warning
+        #np.any returns True if at least one of the conditions is satisfied
         collision_warning = np.any(current_lane_ttc[:2] == 1.0)
+
+        #Checks whether either of the first two TTC bins contains a value of 0.5
+        #In this implementation, 0.5 represents a collision-margin warning
         margin_warning = np.any(current_lane_ttc[:2] == 0.5)
 
         # ======================================
         # TRACK SAFETY WARNING FREQUENCIES
         # ======================================
-        if collision_warning:
-            episode_collision_warning_steps += 1
+        if collision_warning: #Checks whether a collision warning occurred during this timestep
+            episode_collision_warning_steps += 1 #Increments the collision warning counter for the current episode
 
-        if margin_warning:
-            episode_margin_warning_steps += 1
+        if margin_warning: #Checks whether a collision-margin warning occurred during this timestep
+            episode_margin_warning_steps += 1 #Increments the margin warning counter for the current episode
 
-        # Count a timestep once even if both warning types occur.
-        if collision_warning or margin_warning:
-            episode_any_warning_steps += 1
+        #Count a timestep only once, even if both
+        #types of warning occur simultaneously
+        if collision_warning or margin_warning: #Checks whether either type of safety warning occurred
+            episode_any_warning_steps += 1 #Increments the combined warning counter
+            #Using OR ensures a timestep is never counted twice
 
         # ======================================
         # TRACK EPISODE REWARD AND LENGTH
         # ======================================
-        episode_reward += reward
-        episode_length += 1
+        episode_reward += reward #Adds the reward received during this timestep to the episode's total reward
+        episode_length += 1 #Increments the number of steps taken during the current episode
 
         # ======================================
         # CALCULATE NEXT STATE VALUE
         # ======================================
-        with torch.no_grad():
+        with torch.no_grad(): #Disables gradient calculations because we only need the critic's prediction
             if terminated:
-                next_value = 0.0
+                #Checks whether the environment reached a true terminal state
+                #True termination:
+                #No future value should be bootstrapped
+                next_value = 0.0 #Assigns zero because no future rewards are expected after a true terminal state
             else:
+                #Normal transition OR time-limit truncation:
+                #Bootstrap from the next state.
+
+                #Converts the next observation into a PyTorch tensor.
+                #Adds a batch dimension so it can be passed through the network.
                 next_obs_tensor = to_tensor(next_observation).unsqueeze(0)
+                
+                #Convert the context associated with the next observation
+                #into a tensor with shape (1, 4).
                 next_context_tensor = to_tensor(next_context).unsqueeze(0)
-                _, next_state_value = agent(
-                    next_obs_tensor, next_context_tensor
-                )
+
+                #Passes the next observation through the Actor-Critic network
+                _, next_state_value = agent(next_obs_tensor, next_context_tensor)
+
+                #Ignores the actor output and retrieves the critic's estimated next-state value
+                #Extracts the critic's next-state value as a regular Python float
                 next_value = float(next_state_value.item())
 
-        # Store the context paired with the state that generated the action.
-        observations.append(observation.copy())
-        contexts.append(context.copy())
-        actions.append(action)
-        log_probs.append(old_log_prob)
-        rewards.append(float(reward))
-        values.append(current_value)
-        next_values.append(next_value)
-        done_flags.append(done)
+        observations.append(observation.copy()) #Saves a copy of the current observation for later PPO optimization
+        contexts.append(context.copy()) #Saves a copy of the current context as well
+        actions.append(action) #Saves the action taken in the current state
+        log_probs.append(old_log_prob) #Saves the old policy's log probability for the selected action
+        rewards.append(float(reward)) #Saves the reward received during this transition
+        values.append(current_value) #Saves the critic's estimate of the current state's value
+        next_values.append(next_value) #Saves the critic's estimate of the next state's value
+        done_flags.append(done) #Saves whether the transition ended the episode
 
         # ======================================
         # EPISODE TERMINATION
         # ======================================
-        if done:
-            episode_count += 1
+        if done: #Checks whether the current episode has finished
+            episode_count += 1 #Increments the total number of completed episodes
 
-            if terminated:
-                total_terminated += 1
-            elif truncated:
-                total_truncated += 1
+            if terminated: #Checks whether the episode ended because of a true terminal condition
+                total_terminated += 1 #Increments the true termination counter
+            elif truncated: #Checks whether the episode ended because of a truncation condition
+                total_truncated += 1 #Increments the truncation counter
 
-            episode_rewards.append(episode_reward)
-            episode_lengths.append(episode_length)
+            episode_rewards.append(episode_reward) #Saves the total reward accumulated during the episode
+            episode_lengths.append(episode_length) #Saves the total number of steps taken during the episode
 
-            average_episode_speed = (
-                episode_speed_sum / max(episode_speed_steps, 1)
-            )
-            episode_speeds.append(average_episode_speed)
+            #Calculates the average driving speed during the episode
+            #max() prevents division by zero
+            average_episode_speed = (episode_speed_sum / max(episode_speed_steps, 1))
+            episode_speeds.append(average_episode_speed) #Saves the calculated average driving speed
+
+            #Saves whether the vehicle crashed during the episode
+            #True becomes 1, while False becomes 0
             episode_collisions.append(int(vehicle.crashed))
 
-            collision_warning_rate = (
-                episode_collision_warning_steps / max(episode_length, 1)
-            )
-            episode_collision_warnings.append(collision_warning_rate)
+            #Calculates the proportion of episode timesteps containing collision warnings
+            #Divides collision warning steps by total episode length
+            collision_warning_rate = (episode_collision_warning_steps / max(episode_length, 1))
+            episode_collision_warnings.append(collision_warning_rate) #Saves the collision warning frequency for this episode
 
-            margin_warning_rate = (
-                episode_margin_warning_steps / max(episode_length, 1)
-            )
+            #Calculates the proportion of episode timesteps containing margin warnings
+            margin_warning_rate = (episode_margin_warning_steps / max(episode_length, 1))
+
+            #Saves the margin warning frequency for this episode
             episode_margin_warnings.append(margin_warning_rate)
 
-            near_collision_rate = (
-                episode_any_warning_steps / max(episode_length, 1)
-            )
+            #Calculates the proportion of episode timesteps containing either type of warning
+            near_collision_rate = (episode_any_warning_steps / max(episode_length, 1))
+
+            #Saves the combined near-collision warning frequency for this episode
             episode_near_collision_warnings.append(near_collision_rate)
 
-            # Reset all current-episode accumulators.
-            episode_reward = 0.0
-            episode_length = 0
-            episode_speed_sum = 0.0
-            episode_speed_steps = 0
-            episode_collision_warning_steps = 0
-            episode_margin_warning_steps = 0
-            episode_any_warning_steps = 0
+            #==================================
+            #RESET EPISODE STATISTICS
+            #==================================
+            episode_reward = 0.0 #Resets the accumulated episode reward
+            episode_length = 0 #Resets the episode length counter
+            episode_speed_sum = 0.0 #Resets the accumulated vehicle speed
+            episode_speed_steps = 0 #Resets the number of speed measurements
+            episode_collision_warning_steps = 0 #Resets the collision warning counter
+            episode_margin_warning_steps = 0 #Resets the margin warning counter
+            episode_any_warning_steps = 0 #Resets the combined warning counter
 
-            observation, info = env.reset()
-            context = get_context(env)
+            #Reset environment
+            observation, info = env.reset() #Starts a new episode and retrieves its initial observation
+
+            context = get_context(env) #get the context for the initial state of new episode
         else:
+            #If the episode has not ended, continues from the next observation and context
             observation = next_observation
             context = next_context
 
     # ======================================
     # CALCULATE ADVANTAGES USING GAE
     # ======================================
-    advantages = np.zeros(ROLLOUT_STEPS, dtype=np.float32)
-    last_gae = 0.0
 
+    #Creates an array of zeros to store the advantage estimate for every rollout timestep
+    #Each advantage measures how much better an action performed compared to the critic's expectation
+    advantages = np.zeros(ROLLOUT_STEPS, dtype=np.float32)
+    last_gae = 0.0 #Initializes the running GAE calculation to zero
+
+    #Iterates backwards through the collected rollout
+    #GAE works backwards because each advantage depends on the following timestep's advantage
     for t in reversed(range(ROLLOUT_STEPS)):
+
+        #Calculates the TD error (delta).
+        #Measures the difference between the observed reward plus future value 
+        #and the critic's current value estimate
         delta = (
-            rewards[t]
-            + GAMMA * next_values[t]
-            - values[t]
+            rewards[t] #Reward received at the current timestep
+            + GAMMA * next_values[t] #Discounted estimated value of the next state
+            - values[t] #Estimated value of the current state
         )
 
-        # Prevent GAE from propagating across episode boundaries.
-        if done_flags[t]:
+        #Stop GAE propagation across episode boundaries
+        if done_flags[t]: #Checks whether this transition ended an episode
+
+            #Resets the running advantage to the current TD error
+            #Prevents advantage estimates from carrying across separate episodes
             last_gae = delta
         else:
+
+            #Combines the current TD error with the discounted advantage from the next timestep
+            #GAMMA discounts future rewards
+            #GAE_LAMBDA controls how much future TD errors contribute
             last_gae = delta + GAMMA * GAE_LAMBDA * last_gae
 
-        advantages[t] = last_gae
+        advantages[t] = last_gae #Stores the calculated advantage for the current timestep
 
-    returns = advantages + np.array(values)
+    #Return = Advantage + Current Value Estimate
+    #These targets are used to train the critic
+    returns = advantages + np.array(values) #Calculates the critic's target return for each timestep
 
     # ======================================
     # CONVERT ROLLOUT TO TENSORS
     # ======================================
-    observations_tensor = to_tensor(observations)
-    contexts_tensor = to_tensor(contexts)
+    observations_tensor = to_tensor(observations) #Converts all collected observations into a PyTorch tensor
+    contexts_tensor = to_tensor(contexts) #Converts all collected contexts into a PyTorch tensor
 
-    actions_tensor = torch.as_tensor(
-        actions, dtype=torch.long, device=device
-    )
-    old_log_probs_tensor = to_tensor(log_probs)
-    advantages_tensor = to_tensor(advantages)
-    returns_tensor = to_tensor(returns)
+    #Converts the collected actions into a tensor of integer values
+    #torch.long is used because actions represent discrete action indices
+    actions_tensor = torch.as_tensor(actions, dtype=torch.long, device=device)
+    old_log_probs_tensor = to_tensor(log_probs) #Converts the old policy's log probabilities into a PyTorch tensor
+    advantages_tensor = to_tensor(advantages) #Converts the calculated advantages into a PyTorch tensor
+    returns_tensor = to_tensor(returns) #Converts the calculated return targets into a PyTorch tensor
 
-    advantages_tensor = (
-        advantages_tensor - advantages_tensor.mean()
-    ) / (
-        advantages_tensor.std(unbiased=False) + 1e-8
-    )
+    #Normalizes the advantages so they have approximately zero mean and unit variance
+    #This helps stabilize policy gradient updates
+    #1e-8 prevents division by zero if the standard deviation is extremely small
+    advantages_tensor = (advantages_tensor - advantages_tensor.mean()) / (advantages_tensor.std(unbiased=False) + 1e-8)
 
     # ======================================
     # PPO OPTIMIZATION
     # ======================================
-    approx_kls = []
-    clip_fractions = []
-    indices = np.arange(ROLLOUT_STEPS)
+    approx_kls = [] #Stores approximate KL divergence values for monitoring policy changes
+    clip_fractions = [] #Stores the fraction of samples where PPO's probability ratio was clipped
+    indices = np.arange(ROLLOUT_STEPS) #Creates an array of indices representing every collected rollout sample
 
-    for epoch in range(UPDATE_EPOCHS):
-        np.random.shuffle(indices)
+    for epoch in range(UPDATE_EPOCHS): #Repeats the optimization process for the specified number of epochs
+        np.random.shuffle(indices) #Randomly shuffles the sample indices to improve training and avoid fixed data ordering
 
-        for start in range(0, ROLLOUT_STEPS, BATCH_SIZE):
+        for start in range(0, ROLLOUT_STEPS, BATCH_SIZE): #Iterates through the rollout data in mini-batches
+
+            #Calculates the ending index of the current mini-batch
+            #min() ensures the final batch does not exceed the rollout size
             end = min(start + BATCH_SIZE, ROLLOUT_STEPS)
-            batch_indices = indices[start:end]
+            batch_indices = indices[start:end] #Selects the indices belonging to the current mini-batch
 
-            batch_observations = observations_tensor[batch_indices]
-            batch_contexts = contexts_tensor[batch_indices]
-            batch_actions = actions_tensor[batch_indices]
-            batch_old_log_probs = old_log_probs_tensor[batch_indices]
-            batch_advantages = advantages_tensor[batch_indices]
-            batch_returns = returns_tensor[batch_indices]
+            batch_observations = observations_tensor[batch_indices] #Retrieves the observations for the current mini-batch
+            batch_contexts = contexts_tensor[batch_indices] #Retrieves the contexts for the current mini-batch
+            batch_actions = actions_tensor[batch_indices] #Retrieves the actions taken for the current mini-batch
+            batch_old_log_probs = old_log_probs_tensor[batch_indices] #Retrieves the log probabilities calculated using the old policy
+            batch_advantages = advantages_tensor[batch_indices] #Retrieves the normalized advantages for the current mini-batch
+            batch_returns = returns_tensor[batch_indices] #Retrieves the target returns used to train the critic
 
-            # Evaluate stored actions using the same contexts used at collection.
+            #==================================
+            #FORWARD PASS
+            #==================================
+            
+            #Passes the mini-batch observations and previously selected actions through the network
+            #The actor calculates the new log probabilities under the updated policy
+            #Entropy measures the randomness of the action distribution
+            #The critic predicts the values of the current states
+            #The first output is ignored because the actions are already known
             _, new_log_probs, entropy, predicted_values = (
                 agent.get_action_and_value(
                     batch_observations,
@@ -380,111 +596,142 @@ for update in range(1, num_updates + 1):
             # ==================================
             # IMPORTANCE SAMPLING RATIO
             # ==================================
+
+            #Calculates the difference between the new and old log probabilities
+            #This is equivalent to the logarithm of the new-to-old probability ratio
             log_ratio = new_log_probs - batch_old_log_probs
+
+            #Converts the log probability difference into a probability ratio
+            #A ratio above 1 means the new policy makes the action more likely
+            #A ratio below 1 means the new policy makes the action less likely
             ratio = torch.exp(log_ratio)
 
-            with torch.no_grad():
-                approx_kl = ((ratio - 1.0) - log_ratio).mean()
-                clip_fraction = (
-                    torch.abs(ratio - 1.0) > CLIP_EPSILON
-                ).float().mean()
+            with torch.no_grad(): #Disables gradient tracking because these values are only used for monitoring
 
-            approx_kls.append(approx_kl.item())
-            clip_fractions.append(clip_fraction.item())
+                #Calculates an approximate KL divergence between the old and new policies
+                #Helps monitor how much the policy changes during optimization
+                approx_kl = ((ratio - 1.0) - log_ratio).mean()
+
+                #Calculates the proportion of samples whose probability ratio falls outside the clipping range
+                #A higher value means more samples are affected by PPO clipping
+                clip_fraction = (torch.abs(ratio - 1.0) > CLIP_EPSILON).float().mean()
+
+            approx_kls.append(approx_kl.item()) #Saves the approximate KL divergence as a regular Python number
+            clip_fractions.append(clip_fraction.item()) #Saves the clipping fraction as a regular Python number
 
             # ==================================
             # CLIPPED SURROGATE OBJECTIVE
             # ==================================
-            surrogate_1 = ratio * batch_advantages
-            surrogate_2 = (
-                torch.clamp(
-                    ratio,
-                    1.0 - CLIP_EPSILON,
-                    1.0 + CLIP_EPSILON
-                ) * batch_advantages
-            )
 
-            policy_loss = -torch.min(
-                surrogate_1, surrogate_2
-            ).mean()
+            #Calculates the standard PPO policy objective
+            #Multiplies the probability ratio by the estimated advantage
+            surrogate_1 = ratio * batch_advantages
+
+            #Calculates the clipped PPO objective
+            #torch.clamp restricts the probability ratio to the range [0.8, 1.2]
+            #This prevents excessively large policy updates
+            surrogate_2 = (torch.clamp(ratio, 1.0 - CLIP_EPSILON, 1.0 + CLIP_EPSILON) * batch_advantages)
+
+            #Takes the minimum of the regular and clipped objectives
+            #Averages the result across the mini-batch
+            #The negative sign converts the maximization objective into a minimization loss
+            policy_loss = -torch.min(surrogate_1, surrogate_2).mean()
 
             # ==================================
             # ENTROPY REGULARIZATION
             # ==================================
+            #Calculates the average entropy of the actor's action distributions
+            #Higher entropy means the policy is more uncertain and generally more exploratory
             entropy_loss = entropy.mean()
 
             # ==================================
             # VALUE FUNCTION LOSS
             # ==================================
-            value_loss = nn.functional.smooth_l1_loss(
-                predicted_values, batch_returns
-            )
+            #Calculates the critic's prediction error using Smooth L1 Loss (Huber Loss)
+            #Compares the predicted state values against the calculated return targets
+            #Smooth L1 is less sensitive to large errors than standard squared error
+            value_loss = nn.functional.smooth_l1_loss(predicted_values, batch_returns)
 
             # ==================================
             # TOTAL LOSS
             # ==================================
-            loss = (
-                policy_loss
-                - ENTROPY_COEF * entropy_loss
-                + VALUE_COEF * value_loss
-            )
+            #Combines the three PPO training objectives:
+            # 1. Policy loss: Improves the actor's action selection
+            # 2. Entropy bonus: Encourages exploration by discouraging premature certainty
+            # 3. Value loss: Improves the critic's state-value predictions
+            #Entropy is subtracted because we want to maximize it
+            #VALUE_COEF controls the critic's contribution to the total loss
+            loss = (policy_loss - ENTROPY_COEF * entropy_loss + VALUE_COEF * value_loss)
 
             # ==================================
             # BACKPROPAGATION
             # ==================================
+            #Clears gradients from the previous optimization step
+            #Prevents gradients from accumulating between mini-batches
             optimizer.zero_grad()
+
+            #Calculates gradients of the total loss with respect to network parameters
+            #These gradients determine how the network weights should change
             loss.backward()
-            nn.utils.clip_grad_norm_(
-                agent.parameters(), MAX_GRAD_NORM
-            )
+
+            #Clips the overall gradient norm to MAX_GRAD_NORM
+            #Helps prevent excessively large updates and unstable training
+            nn.utils.clip_grad_norm_(agent.parameters(), MAX_GRAD_NORM)
+
+            #Uses the Adam optimizer to update the Actor-Critic network parameters
+            #The network learns from the calculated gradients
             optimizer.step()
 
     # ==========================================
     # SAVE MODEL CHECKPOINTS
     # ==========================================
-    if update % 10 == 0:
-        checkpoint_path = (
-            f"models/context_ppo_checkpoint_{update}.pth"
-        )
+    if update % 10 == 0: #Checks whether the current update is divisible by 10
+        #A checkpoint is saved every 10 PPO updates
+        #Creates a filename containing the current update number
+        checkpoint_path = (f"models/context_ppo_checkpoint_{update}.pth")
 
         torch.save(
             {
-                "model_state_dict": agent.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "observation_shape": observation_shape,
-                "action_dim": action_dim,
-                "context_dim": CONTEXT_DIM,
-                "context_radius": CONTEXT_RADIUS,
-                "max_context_vehicles": MAX_CONTEXT_VEHICLES,
-                "speed_normalizer": SPEED_NORMALIZER,
-                "acceleration_normalizer": ACCELERATION_NORMALIZER,
-                "seed": SEED,
-                "update": update,
-                "global_step": global_step
+                "model_state_dict": agent.state_dict(), #Saves the Actor-Critic network's learned parameters
+                "optimizer_state_dict": optimizer.state_dict(), #Saves the optimizer state, including its internal Adam statistics
+                "observation_shape": observation_shape, #Saves the observation dimensions required to reconstruct the network
+                "action_dim": action_dim, #Saves the number of available actions
+                "context_dim": CONTEXT_DIM, #Saves the number of contexts calculated each experience (4)
+                "context_radius": CONTEXT_RADIUS, #Saves the radius used to include nearby vehicles in context calculations
+                "max_context_vehicles": MAX_CONTEXT_VEHICLES, #Saves the max number of vehicles that can be taken into consideration for density context
+                "speed_normalizer": SPEED_NORMALIZER, #Saves value used to normalize speed context
+                "acceleration_normalizer": ACCELERATION_NORMALIZER, #Saves value used to normalize the commanded acceleration context
+                "seed": SEED, #Saves the random seed used during training
+                "update": update, #Saves the current PPO update number
+                "global_step": global_step #Saves the total number of environment interactions so far
             },
-            checkpoint_path
+            checkpoint_path #Specifies where the checkpoint file will be saved
         )
         print(f"Checkpoint saved: {checkpoint_path}")
 
     # ==========================================
     # TRAINING PROGRESS
     # ==========================================
-    if len(episode_rewards) > 0:
-        recent_rewards = episode_rewards[-100:]
-        recent_lengths = episode_lengths[-100:]
-        recent_speeds = episode_speeds[-100:]
-        recent_collisions = episode_collisions[-100:]
-        recent_collision_warnings = episode_collision_warnings[-100:]
-        recent_margin_warnings = episode_margin_warnings[-100:]
-        recent_near_collisions = episode_near_collision_warnings[-100:]
+    if len(episode_rewards) > 0: #Checks whether at least one episode has been completed
+        #Last 100 completed episodes
+        recent_rewards = episode_rewards[-100:] #Retrieves the rewards from the most recent 100 completed episodes
+        recent_lengths = episode_lengths[-100:] #Retrieves the lengths of the most recent 100 episodes
+        recent_speeds = episode_speeds[-100:] #Retrieves the average driving speeds from the most recent 100 episodes
+        recent_collisions = episode_collisions[-100:] #Retrieves collision results from the most recent 100 episodes
+        recent_collision_warnings = episode_collision_warnings[-100:] #Retrieves collision warning rates from the most recent 100 episodes
+        recent_margin_warnings = episode_margin_warnings[-100:] #Retrieves collision-margin warning rates from the most recent 100 episodes
+        recent_near_collisions = episode_near_collision_warnings[-100:] #Retrieves combined near-collision warning rates from the most recent 100 episodes
 
-        mean_reward = np.mean(recent_rewards)
-        mean_length = np.mean(recent_lengths)
-        mean_speed = np.mean(recent_speeds)
-        collision_rate = np.mean(recent_collisions) * 100
-        collision_warning_rate = np.mean(recent_collision_warnings) * 100
-        margin_warning_rate = np.mean(recent_margin_warnings) * 100
-        near_collision_rate = np.mean(recent_near_collisions) * 100
+        mean_reward = np.mean(recent_rewards) #Calculates the average total reward across the recent episodes
+        mean_length = np.mean(recent_lengths) #Calculates the average episode length
+        mean_speed = np.mean(recent_speeds) #Calculates the average driving speed across the recent episodes
+
+        #Calculates the percentage of episodes that ended with a collision
+        #Each episode contributes either 1 (collision) or 0 (no collision)
+        collision_rate = np.mean(recent_collisions) * 100 
+        collision_warning_rate = np.mean(recent_collision_warnings) * 100 #Calculates the average percentage of timesteps containing collision warnings
+        margin_warning_rate = np.mean(recent_margin_warnings) * 100 #Calculates the average percentage of timesteps containing margin warnings
+        near_collision_rate = np.mean(recent_near_collisions) * 100 #Calculates the average percentage of timesteps containing either type of warning
 
         print("\\n" + "=" * 50)
         print(f"Update: {update}/{num_updates}")
@@ -519,27 +766,27 @@ for update in range(1, num_updates + 1):
 # ==========================================
 torch.save(
     {
-        "model_state_dict": agent.state_dict(),
-        "optimizer_state_dict": optimizer.state_dict(),
-        "observation_shape": observation_shape,
-        "action_dim": action_dim,
+        "model_state_dict": agent.state_dict(), #Saves the final trained Actor-Critic network parameters
+        "optimizer_state_dict": optimizer.state_dict(), #Saves the final Adam optimizer state
+        "observation_shape": observation_shape, #Saves the dimensions of the environment's observation space
+        "action_dim": action_dim, #Saves the number of available actions
         "context_dim": CONTEXT_DIM,
         "context_radius": CONTEXT_RADIUS,
         "max_context_vehicles": MAX_CONTEXT_VEHICLES,
         "speed_normalizer": SPEED_NORMALIZER,
         "acceleration_normalizer": ACCELERATION_NORMALIZER,
-        "seed": SEED,
-        "total_timesteps": global_step,
-        "episode_rewards": episode_rewards,
-        "episode_lengths": episode_lengths,
-        "episode_speeds": episode_speeds,
-        "episode_collisions": episode_collisions,
-        "episode_collision_warnings": episode_collision_warnings,
-        "episode_margin_warnings": episode_margin_warnings,
-        "episode_near_collision_warnings": episode_near_collision_warnings,
-        "update": num_updates
+        "seed": SEED, #Saves the random seed used during training
+        "total_timesteps": global_step, #Saves the actual number of environment interactions completed
+        "episode_rewards": episode_rewards, #Saves the reward history for all completed episodes
+        "episode_lengths": episode_lengths, #Saves the episode length history
+        "episode_speeds": episode_speeds, #Saves the average driving speed for every completed episode
+        "episode_collisions": episode_collisions, #Saves the collision history
+        "episode_collision_warnings": episode_collision_warnings, #Saves the collision warning rate history
+        "episode_margin_warnings": episode_margin_warnings, #Saves the collision-margin warning rate history
+        "episode_near_collision_warnings": episode_near_collision_warnings, #Saves the combined near-collision warning rate history
+        "update": num_updates #Saves the total number of PPO updates performed
     },
-    "models/context_ppo_baseline.pth"
+    "models/context_ppo_baseline.pth" #Specifies the filename and directory for the final trained model
 )
 
 print("\\nContext-conditioned PPO training completed.")
