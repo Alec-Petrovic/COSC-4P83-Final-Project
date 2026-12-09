@@ -57,6 +57,7 @@ MODEL_REGISTRY = [
     {"name": "PPO",         "path": "models/ppo_baseline.pth",          "kind": "ppo"},
     {"name": "Lagr",        "path": "models/lagrange_ppo.pth",          "kind": "lagrangian"},
     {"name": "Context PPO", "path": "models/context_ppo_baseline.pth",  "kind": "context"},
+    {"name": "Context DQN", "path": "models/context_dqn_highway.pth",   "kind": "context_dqn"},
 ]
 
 REFERENCE_MODEL = "PPO"  # paired comparisons are made against this model
@@ -192,24 +193,41 @@ def load_agent(spec):
 
     if spec["kind"] == "ppo":
         agent = ActorCritic(obs_shape, action_dim)
+        state_key = "model_state_dict"
     elif spec["kind"] == "lagrangian":
         agent = LagrangianActorCritic(obs_shape, action_dim)
+        state_key = "model_state_dict"
     elif spec["kind"] == "context":
         check_context_compatibility(checkpoint)
         agent = ContextActorCritic(
             obs_shape, action_dim, checkpoint["context_dim"]
         )
+        state_key = "model_state_dict"
+    elif spec["kind"] == "context_dqn":
+        check_context_compatibility(checkpoint)
+        agent = ContextQNetwork(
+            obs_shape, checkpoint["context_dim"], action_dim
+        )
+        state_key = "q_network_state_dict"
+        # temperature used only when DETERMINISTIC = False
+        agent.eval_tau = float(checkpoint.get("final_temperature", TAU_MIN))
     else:
         raise ValueError(f"Unknown model kind: {spec['kind']}")
 
     agent.to(device)
-    agent.load_state_dict(checkpoint["model_state_dict"])
+    agent.load_state_dict(checkpoint[state_key])
     agent.eval()
     return agent, checkpoint
 
-
 @torch.no_grad()
 def select_action(kind, agent, obs_tensor, context_tensor):
+    if kind == "context_dqn":
+        q_values = agent(obs_tensor, context_tensor)
+        if DETERMINISTIC:
+            return int(torch.argmax(q_values, dim=-1).item())
+        # Boltzmann sampling, same as the DQN training policy
+        return int(Categorical(logits=q_values / agent.eval_tau).sample().item())
+
     if kind == "ppo":
         logits, _ = agent(obs_tensor)
     elif kind == "lagrangian":
@@ -220,7 +238,6 @@ def select_action(kind, agent, obs_tensor, context_tensor):
     if DETERMINISTIC:
         return int(torch.argmax(logits, dim=-1).item())
     return int(Categorical(logits=logits).sample().item())
-
 
 def to_tensor(array):
     return torch.as_tensor(
